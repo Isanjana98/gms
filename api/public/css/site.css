@@ -1378,6 +1378,67 @@ p {
   }
 }
 
+/* --------------------------------------------- javascript-driven motion */
+
+/*
+ * Where GSAP, anime.js or Motion drives an element, it writes `opacity` and
+ * `transform` itself on every frame and owns the easing. The transitions
+ * declared earlier in this file would then ease the result a second time,
+ * which is exactly what makes an otherwise good animation feel late and
+ * mushy. These rules get out of the way of whichever library has taken over.
+ *
+ * None of it is load-bearing. With the libraries absent no marker class or
+ * attribute is ever set, nothing below matches, and the plain CSS behaviour
+ * above is what runs — which is also what happens under reduced motion,
+ * where site.js declines to use them at all.
+ */
+
+/* Set by site.js on any reveal target a library has claimed. */
+.js [data-reveal][data-reveal-owner] {
+  transition: none;
+}
+
+/*
+ * The headline's words, each wrapped in its own span by site.js so GSAP can
+ * stagger them in. inline-block is what makes a word transformable at all;
+ * the spans and these styles are cleared once the animation finishes.
+ */
+.hero h1 .word {
+  display: inline-block;
+  will-change: transform;
+}
+
+/*
+ * GSAP drives the marquee so its speed can follow the scroll, and site.js
+ * clears the keyframe animation inline — which leaves the hover pause above
+ * with no animation to pause. Motion handles that instead, by pausing the
+ * tween.
+ */
+html.js-gsap .marquee:hover .marquee__track {
+  animation-play-state: running;
+}
+
+/*
+ * Motion owns the buttons' transform: the hover lift, the press and the
+ * release all come from one spring, so the transition and the `:hover` rule
+ * that used to produce the lift both stand down. The colour wash on ::before
+ * is untouched — it is a pseudo-element and nothing scripted goes near it.
+ */
+html.js-motion .btn {
+  transition: box-shadow 0.25s var(--ease), background-color 0.25s var(--ease),
+    color 0.25s var(--ease), border-color 0.25s var(--ease);
+}
+
+html.js-motion .btn:hover {
+  transform: none;
+}
+
+/* Motion springs the lightbox open and fades it shut. */
+html.js-motion .lightbox,
+html.js-motion .lightbox img {
+  transition: none;
+}
+
 /* --------------------------------------------------------- reduced motion */
 
 /*

@@ -5,6 +5,22 @@
     $siteName = $branding['gym_name'] ?? config('app.name');
     $fullTitle = $pageTitle ? "{$pageTitle} · {$siteName}" : ($seoTitle ?: $siteName);
     $description = $metaDescription ?? $seoDescription ?? ($branding['tagline'] ?? '');
+
+    /*
+     * A cache-busted URL for our own static files.
+     *
+     * The host serves these with a long cache life and deployment is a manual
+     * file copy, so without the modification time on the end a returning
+     * visitor keeps the previous build's stylesheet and script until they
+     * think to hard-refresh — and the first they know of it is a page that
+     * animates wrongly or not at all. The vendor files below do not need it:
+     * their names carry a version and they are replaced, not edited.
+     */
+    $assetUrl = function (string $path): string {
+        $file = public_path($path);
+
+        return asset($path).(is_file($file) ? '?v='.filemtime($file) : '');
+    };
 @endphp
 <!doctype html>
 <html lang="en" class="no-js">
@@ -52,9 +68,33 @@
         ) }}">
     @endif
 
-    <link rel="stylesheet" href="{{ asset('css/site.css') }}">
-    {{-- Deferred: nothing here is needed before the page paints. --}}
-    <script src="{{ asset('js/site.js') }}" defer></script>
+    <link rel="stylesheet" href="{{ $assetUrl('css/site.css') }}">
+
+    {{--
+        The animation libraries, then the code that uses them.
+
+        All deferred, so none of them blocks the first paint: the browser
+        fetches them in parallel while it is still parsing this document and
+        runs them in the order they appear here, which is the order site.js
+        needs — it reads `gsap`, `anime` and `Motion` off `window` at startup
+        and quietly does without any that is missing.
+
+        Self-hosted rather than loaded from a CDN. A third-party script tag
+        on every page is a third party who can change what runs on this site,
+        and sees every visitor's address while doing it; these are four files
+        in the same deployment as everything else.
+
+        Together they are roughly 270 KB uncompressed and about 80 KB over
+        the wire. That is the real cost of this, and it is paid on a page
+        where the hero photograph alone is usually larger. Dropping one is a
+        matter of deleting its tag: site.js checks for each library
+        separately and falls back to its own plain implementation.
+    --}}
+    <script src="{{ asset('js/vendor/gsap.min.js') }}" defer></script>
+    <script src="{{ asset('js/vendor/ScrollTrigger.min.js') }}" defer></script>
+    <script src="{{ asset('js/vendor/anime.iife.min.js') }}" defer></script>
+    <script src="{{ asset('js/vendor/motion.js') }}" defer></script>
+    <script src="{{ $assetUrl('js/site.js') }}" defer></script>
 
     {{-- Tells Google this is a local business: opening hours, address and
          phone number can then show directly in search results. --}}

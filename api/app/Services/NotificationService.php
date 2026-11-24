@@ -7,6 +7,7 @@ use App\Models\Member;
 use App\Models\Membership;
 use App\Models\Notification;
 use App\Models\Payment;
+use App\Services\Notifications\WhatsAppSender;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
 
@@ -158,6 +159,19 @@ class NotificationService
             $channels['SMS'] = $member->telephone;
         }
 
+        /*
+         * WhatsApp only once it is actually configured, unlike SMS above.
+         *
+         * SMS predates this and queues regardless, which is harmless while
+         * nothing drains it. WhatsApp does have a sender, so queueing it
+         * unconfigured would mean a row per member per reminder marked FAILED
+         * every fifteen minutes - and a real failure would be invisible among
+         * them.
+         */
+        if (filled($member->telephone) && config('gms.whatsapp.enabled')) {
+            $channels['WHATSAPP'] = $member->telephone;
+        }
+
         $created = 0;
 
         foreach ($channels as $channel => $recipient) {
@@ -229,6 +243,7 @@ class NotificationService
                         // An in-app message is delivered the moment it exists.
                         'IN_APP' => $notification->markSent(),
                         'EMAIL' => $this->sendEmail($notification),
+                        'WHATSAPP' => app(WhatsAppSender::class)->send($notification),
                         // No provider chosen yet (SRS 21). Left PENDING on
                         // purpose rather than marked FAILED: the message is
                         // correct and ready, and marking it failed would make

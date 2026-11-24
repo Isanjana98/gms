@@ -99,6 +99,70 @@ return [
 
     /*
     |---------------------------------------------------------------------
+    | WhatsApp Business (SRS 21)
+    |---------------------------------------------------------------------
+    |
+    | Meta's Cloud API, talked to directly rather than through a reseller:
+    | the notification queue and its per-channel senders already exist, so a
+    | provider in between would only add a fee and a second outage to worry
+    | about.
+    |
+    | Nothing is queued on this channel until `enabled` is true, so an
+    | unconfigured install does not accumulate messages it can never send.
+    */
+    'whatsapp' => [
+        'enabled' => env('WHATSAPP_ENABLED', false),
+
+        // From Meta: WhatsApp Manager -> API Setup. The phone number id is
+        // NOT the phone number - it is a long numeric id beside it.
+        'phone_number_id' => env('WHATSAPP_PHONE_NUMBER_ID'),
+
+        // A permanent System User token. A temporary one from the dashboard
+        // expires in 24 hours and the reminders stop without a word.
+        'token' => env('WHATSAPP_TOKEN'),
+
+        'api_version' => env('WHATSAPP_API_VERSION', 'v21.0'),
+        'http_timeout' => (int) env('WHATSAPP_HTTP_TIMEOUT', 15),
+
+        // Dialling code prepended to a local number. Members are stored as
+        // 077..., and the API wants 9477... with no plus and no leading zero.
+        'country_code' => env('WHATSAPP_COUNTRY_CODE', '94'),
+
+        /*
+         * Business-initiated messages must use a template Meta has approved;
+         * free text is only allowed inside the 24 hours after a member
+         * messages you, which a reminder never is. So each notification type
+         * maps to a template name and the parameters that fill it, in order.
+         *
+         * A parameter is either a key in the notification's `data`, or one of
+         * the built-ins: member_name, body, subject.
+         *
+         * The names below are placeholders. Put your own approved names in
+         * .env once Meta has passed them - a template name that does not
+         * exist fails with "template name does not exist in the translation",
+         * which is reported against the notification rather than swallowed.
+         */
+        'templates' => [
+            'MEMBERSHIP_EXPIRY_REMINDER' => [
+                'name' => env('WHATSAPP_TEMPLATE_EXPIRY_REMINDER', 'membership_expiry_reminder'),
+                'language' => env('WHATSAPP_TEMPLATE_LANGUAGE', 'en'),
+                'params' => ['member_name', 'body'],
+            ],
+            'MEMBERSHIP_EXPIRED' => [
+                'name' => env('WHATSAPP_TEMPLATE_EXPIRED', 'membership_expired'),
+                'language' => env('WHATSAPP_TEMPLATE_LANGUAGE', 'en'),
+                'params' => ['member_name', 'body'],
+            ],
+            'PAYMENT_CONFIRMATION' => [
+                'name' => env('WHATSAPP_TEMPLATE_PAYMENT', 'payment_confirmation'),
+                'language' => env('WHATSAPP_TEMPLATE_LANGUAGE', 'en'),
+                'params' => ['member_name', 'body'],
+            ],
+        ],
+    ],
+
+    /*
+    |---------------------------------------------------------------------
     | Memberships & notifications (SRS 6, 21)
     |---------------------------------------------------------------------
     */
