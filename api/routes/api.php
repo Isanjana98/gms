@@ -253,12 +253,21 @@ Route::middleware(['auth:sanctum', 'staff.only', 'active.user'])->group(function
         Route::get('memberships', [MembershipController::class, 'index'])->name('memberships.index');
         Route::get('memberships/{membership}', [MembershipController::class, 'show'])->name('memberships.show');
         Route::get('memberships/{membership}/renewal-preview', [MembershipController::class, 'renewalPreview'])->name('memberships.renewal-preview');
+        Route::get('memberships/{membership}/upgrade-preview', [MembershipController::class, 'upgradePreview'])->name('memberships.upgrade-preview');
     });
 
     Route::post('memberships', [MembershipController::class, 'store'])
         ->middleware('permission:'.Permissions::MEMBERSHIPS_CREATE)->name('memberships.store');
     Route::post('memberships/{membership}/renew', [MembershipController::class, 'renew'])
         ->middleware('permission:'.Permissions::MEMBERSHIPS_RENEW)->name('memberships.renew');
+    // Replaces a running term rather than following it, and carries what was
+    // paid across (SRS 6).
+    Route::post('memberships/{membership}/upgrade', [MembershipController::class, 'upgrade'])
+        ->middleware('permission:'.Permissions::MEMBERSHIPS_RENEW)->name('memberships.upgrade');
+    // Re-prices a term that may already have been paid for, so it sits with
+    // the refund permission rather than the membership ones.
+    Route::post('memberships/{membership}/discount', [MembershipController::class, 'discount'])
+        ->middleware('permission:'.Permissions::PAYMENTS_REFUND)->name('memberships.discount');
     Route::post('memberships/{membership}/activate', [MembershipController::class, 'activate'])
         ->middleware('permission:'.Permissions::MEMBERSHIPS_CREATE)->name('memberships.activate');
     Route::post('memberships/{membership}/suspend', [MembershipController::class, 'suspend'])
@@ -277,6 +286,27 @@ Route::middleware(['auth:sanctum', 'staff.only', 'active.user'])->group(function
         ->middleware('permission:'.Permissions::PAYMENTS_CREATE)->name('payments.store');
     Route::post('payments/{payment}/refund', [PaymentController::class, 'refund'])
         ->middleware('permission:'.Permissions::PAYMENTS_REFUND)->name('payments.refund');
+
+    /*
+     * Correcting what the desk got wrong (SRS 17).
+     *
+     * All four behind PAYMENTS_REFUND rather than PAYMENTS_CREATE. Recording
+     * a payment and rewriting one that has already been receipted are not the
+     * same privilege, and in the seeded roles only the second is withheld
+     * from the front desk.
+     *
+     * There is deliberately no DELETE. A receipt number that simply stops
+     * existing is the shape a covered-up theft leaves; `void` keeps the row
+     * and stops it counting.
+     */
+    Route::match(['put', 'patch'], 'payments/{payment}', [PaymentController::class, 'update'])
+        ->middleware('permission:'.Permissions::PAYMENTS_REFUND)->name('payments.update');
+    Route::post('payments/{payment}/correct-amount', [PaymentController::class, 'correctAmount'])
+        ->middleware('permission:'.Permissions::PAYMENTS_REFUND)->name('payments.correct-amount');
+    Route::post('payments/{payment}/void', [PaymentController::class, 'void'])
+        ->middleware('permission:'.Permissions::PAYMENTS_REFUND)->name('payments.void');
+    Route::post('payments/{payment}/reassign', [PaymentController::class, 'reassign'])
+        ->middleware('permission:'.Permissions::PAYMENTS_REFUND)->name('payments.reassign');
 
     Route::middleware('permission:'.Permissions::INVOICES_VIEW)->group(function () {
         Route::get('invoices', [InvoiceController::class, 'index'])->name('invoices.index');

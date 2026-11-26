@@ -175,7 +175,7 @@ class DashboardService
         // automatically and "today's revenue" is genuinely what was taken.
         return round((float) Payment::query()
             ->forBranch($branchId)
-            ->completed()
+            ->cash()
             ->whereBetween('paid_at', [$from->copy()->startOfDay(), $to->copy()->endOfDay()])
             ->sum('amount'), 2);
     }

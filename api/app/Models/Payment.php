@@ -82,6 +82,25 @@ class Payment extends Model
         return $query->whereIn('status', ['COMPLETED', 'REFUNDED']);
     }
 
+    /**
+     * Rows where money crossed the counter — what revenue reporting means.
+     *
+     * A credit transfer is a matched pair that sums to nothing: the member
+     * upgrading from a monthly to an annual plan had their money moved, not
+     * collected again. Counting it would add the same payment to gross a
+     * second time and add its mirror to refunds, so a gym that upgraded one
+     * member would appear to have both taken and refunded an extra term. The
+     * net figure survives that; "we took X and gave Y back" does not, and
+     * that is the pair of numbers anyone actually reads.
+     *
+     * Settlement still uses completed(): on each individual membership the
+     * transfer genuinely is money arriving or leaving.
+     */
+    public function scopeCash(Builder $query): Builder
+    {
+        return $query->completed()->where('payment_type', '!=', PaymentType::CREDIT_TRANSFER->value);
+    }
+
     public function scopeBetween(Builder $query, string $from, string $to): Builder
     {
         return $query->whereBetween('paid_at', [

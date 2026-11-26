@@ -187,7 +187,9 @@ class ReportService
      */
     public function revenue(string $from, string $to, ?int $branchId = null): array
     {
-        $base = fn () => Payment::query()->forBranch($branchId)->completed()->between($from, $to);
+        // cash(), not completed(): a credit transfer moved money between two
+        // of this member's own terms and must not read as takings.
+        $base = fn () => Payment::query()->forBranch($branchId)->cash()->between($from, $to);
 
         $byMethod = $base()
             ->selectRaw('method, COUNT(*) AS count, SUM(amount) AS total')
@@ -362,7 +364,7 @@ class ReportService
     {
         $income = Payment::query()
             ->forBranch($branchId)
-            ->completed()
+            ->cash()
             ->between($from, $to)
             ->selectRaw("DATE_FORMAT(paid_at, '%Y-%m') AS period, SUM(amount) AS total")
             ->groupByRaw("DATE_FORMAT(paid_at, '%Y-%m')")

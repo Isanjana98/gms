@@ -299,6 +299,9 @@ export function statusTone(status?: string | null): Tone {
     case 'CANCELLED':
     case 'SUSPENDED':
     case 'FAILED':
+    // A payment that should never have been recorded. Read as plainly as a
+    // cancellation, because that is what it is.
+    case 'VOID':
     case 'OFFLINE':
     case 'ERROR':
     case 'UNPAID':

@@ -53,6 +53,8 @@ export interface Membership {
   member_id: number
   membership_plan_id: number
   renewed_from_id: number | null
+  /** Set when this term replaced a running one rather than following it. */
+  upgraded_from_id: number | null
   reference: string
   plan_name: string
   start_date: string
@@ -66,11 +68,41 @@ export interface Membership {
   final_amount: number
   paid_amount: number
   balance: number
+  /**
+   * Held on this term beyond its price — a discount applied after the member
+   * had already paid, or an upgrade that carried more across than the new
+   * term costs. Owed back to the member.
+   */
+  credit_amount: number
   payment_status: SettlementStatus
   status: MembershipStatus
   status_label: string
+  cancellation_reason?: string | null
   notes?: string | null
   member?: MemberSummary
+}
+
+/** What an upgrade would cost, quoted before anything is committed. */
+export interface UpgradePreview {
+  plan: { id: number; name: string; duration_label: string }
+  start_date: string
+  end_date: string
+  price: number
+  discount: number
+  registration_fee: number
+  final_amount: number
+  /** Everything paid on the term being replaced; all of it comes off. */
+  credit_from_current: number
+  amount_due: number
+  /** Non-zero only when the new term costs less than has already been paid. */
+  refund_due: number
+  replaces: {
+    id: number
+    reference: string
+    plan_name: string
+    end_date: string
+    days_remaining: number
+  }
 }
 
 export interface MemberSummary {

@@ -1,17 +1,15 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import {
   Alert,
   Button,
   Card,
   EmptyState,
-  Field,
   FilterBar,
   FileButton,
   Input,
   LoadingBlock,
   MemberCell,
-  Modal,
   PageHeader,
   Select,
   StatusBadge,
@@ -19,7 +17,7 @@ import {
   Td,
   Th,
 } from '../components/ui'
-import { useConfirm } from '../components/Confirm'
+import { CorrectModal, RefundModal } from '../components/PaymentActions'
 import { Pager, RecordCard, RecordList } from '../components/RecordList'
 import { api, errorMessage } from '../lib/api'
 import { P, useAuth } from '../lib/auth'
@@ -36,6 +34,7 @@ export function PaymentsPage() {
   const [method, setMethod] = useState('')
   const [page, setPage] = useState(1)
   const [refunding, setRefunding] = useState<Payment | null>(null)
+  const [correcting, setCorrecting] = useState<Payment | null>(null)
   const [notice, setNotice] = useState<{ tone: 'success' | 'danger'; text: string } | null>(null)
 
   const { data, isLoading, error } = useQuery({
@@ -130,7 +129,12 @@ export function PaymentsPage() {
                       >
                         Receipt
                       </FileButton>
-                      {can(P.paymentsRefund) && !payment.is_refund && payment.status !== 'REFUNDED' && (
+                      {can(P.paymentsRefund) && payment.status !== 'VOID' && (
+                        <Button size="sm" variant="ghost" onClick={() => setCorrecting(payment)}>
+                          Correct
+                        </Button>
+                      )}
+                      {can(P.paymentsRefund) && !payment.is_refund && payment.status === 'COMPLETED' && (
                         <Button size="sm" variant="ghost" onClick={() => setRefunding(payment)}>
                           Refund
                         </Button>
@@ -162,6 +166,14 @@ export function PaymentsPage() {
                           <StatusBadge status="REFUNDED" />
                         </span>
                       )}
+                      {/* A voided row stays on the list rather than
+                          disappearing: a receipt number that simply stops
+                          existing is what nobody can account for later. */}
+                      {payment.status === 'VOID' && (
+                        <span className="ml-1.5">
+                          <StatusBadge status="VOID" />
+                        </span>
+                      )}
                     </Td>
                     <Td>
                       <MemberCell member={payment.member} />
@@ -186,7 +198,12 @@ export function PaymentsPage() {
                         >
                           Receipt
                         </FileButton>
-                        {can(P.paymentsRefund) && !payment.is_refund && payment.status !== 'REFUNDED' && (
+                        {can(P.paymentsRefund) && payment.status !== 'VOID' && (
+                          <Button size="sm" variant="ghost" onClick={() => setCorrecting(payment)}>
+                            Correct
+                          </Button>
+                        )}
+                        {can(P.paymentsRefund) && !payment.is_refund && payment.status === 'COMPLETED' && (
                           <Button size="sm" variant="ghost" onClick={() => setRefunding(payment)}>
                             Refund
                           </Button>
@@ -216,106 +233,19 @@ export function PaymentsPage() {
           }}
         />
       )}
+
+      {correcting && (
+        <CorrectModal
+          payment={correcting}
+          onClose={() => setCorrecting(null)}
+          onDone={(message) => {
+            setCorrecting(null)
+            setNotice({ tone: 'success', text: message })
+            queryClient.invalidateQueries({ queryKey: ['payments'] })
+          }}
+        />
+      )}
     </>
   )
 }
 
-function RefundModal({
-  payment,
-  onClose,
-  onDone,
-}: {
-  payment: Payment
-  onClose: () => void
-  onDone: (message: string) => void
-}) {
-  const [amount, setAmount] = useState(String(payment.amount))
-  const [reason, setReason] = useState('')
-  const [error, setError] = useState<string | null>(null)
-
-  const confirm = useConfirm()
-
-  const refund = useMutation({
-    mutationFn: async () =>
-      (await api.post(`/payments/${payment.id}/refund`, { amount: Number(amount), reason: reason || undefined })).data,
-    onSuccess: (data: { message: string }) => onDone(data.message),
-    onError: (err) => setError(errorMessage(err)),
-  })
-
-  /**
-   * A second step before money goes back.
-   *
-   * The form itself can be filled in and submitted without ever stating the
-   * amount plainly — this does, next to the member's name, so an extra zero
-   * is caught before the till is short.
-   */
-  const start = async () => {
-    const value = Number(amount)
-
-    if (!value || value <= 0) {
-      setError('Enter an amount greater than zero.')
-      return
-    }
-
-    const ok = await confirm({
-      title: 'Record this refund?',
-      tone: 'danger',
-      confirmLabel: `Refund ${money(value)}`,
-      message: (
-        <>
-          <strong>{money(value)}</strong> will be recorded as returned to {payment.member?.full_name ?? 'this member'}.
-        </>
-      ),
-      detail: (
-        <>
-          The original receipt {payment.receipt_number} is kept exactly as issued. The refund is added as its own entry
-          in the ledger, and cannot be removed.
-        </>
-      ),
-    })
-
-    if (ok) refund.mutate()
-  }
-
-  return (
-    <Modal
-      open
-      onClose={onClose}
-      title={`Refund receipt ${payment.receipt_number}`}
-      footer={
-        <>
-          <Button variant="secondary" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button variant="danger" loading={refund.isPending} onClick={start}>
-            Record refund
-          </Button>
-        </>
-      }
-    >
-      <div className="space-y-4">
-        {error && <Alert>{error}</Alert>}
-
-        <div className="rounded-lg bg-ink-50 p-3 text-sm">
-          <div className="flex justify-between">
-            <span className="text-ink-500">{payment.member?.full_name}</span>
-            <span className="tabular font-medium">{money(payment.amount)}</span>
-          </div>
-          <p className="mt-1 text-xs text-ink-500">{dateTime(payment.paid_at)} · {payment.method_label}</p>
-        </div>
-
-        <Field label="Refund amount" required hint="Can be less than the original for a partial refund.">
-          <Input type="number" step="0.01" min="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} />
-        </Field>
-
-        <Field label="Reason">
-          <Input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Why is this being refunded?" />
-        </Field>
-
-        <p className="text-xs text-ink-500">
-          The original receipt is kept exactly as issued. The refund is recorded as its own entry in the ledger.
-        </p>
-      </div>
-    </Modal>
-  )
-}

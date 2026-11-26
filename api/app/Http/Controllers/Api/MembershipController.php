@@ -167,6 +167,146 @@ class MembershipController extends Controller
         ]);
     }
 
+    /**
+     * POST /api/memberships/{membership}/upgrade
+     *
+     * SRS 6 - Move the member onto a different plan part-way through a term,
+     * carrying what they have already paid onto the new one.
+     *
+     * Gated on MEMBERSHIPS_RENEW rather than a permission of its own: it is
+     * the same act as a renewal from the desk's point of view - superseding
+     * one term with another - and a new permission would be unassigned on
+     * every existing installation, so nobody could use this until somebody
+     * noticed and edited the roles.
+     */
+    public function upgrade(Request $request, Membership $membership): JsonResponse
+    {
+        abort_unless($request->user()->can(Permissions::MEMBERSHIPS_RENEW), 403);
+
+        $data = $request->validate([
+            'membership_plan_id' => ['required', 'integer', 'exists:membership_plans,id'],
+            'start_date' => ['nullable', 'date'],
+            'discount' => ['nullable', 'numeric', 'min:0'],
+            'registration_fee' => ['nullable', 'numeric', 'min:0'],
+            'notes' => ['nullable', 'string', 'max:1000'],
+            'activate' => ['nullable', 'boolean'],
+        ]);
+
+        $plan = MembershipPlan::findOrFail($data['membership_plan_id']);
+
+        // Read before the upgrade: afterwards the old term holds nothing,
+        // because all of it has been moved onto the new one.
+        $credit = round((float) $membership->paid_amount, 2);
+
+        try {
+            $upgraded = $this->memberships->upgrade($membership, $plan, $data);
+        } catch (\InvalidArgumentException|\RuntimeException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        }
+
+        $upgraded->load(['member:id,full_name,membership_number', 'plan:id,name,code', 'invoices']);
+        $membership->refresh();
+
+        return (new MembershipResource($upgraded))
+            ->additional([
+                'message' => sprintf(
+                    'Upgraded to %s (%s), running %s to %s. %s balance outstanding.',
+                    $upgraded->plan_name,
+                    $upgraded->reference,
+                    $upgraded->start_date->format('d M Y'),
+                    $upgraded->end_date->format('d M Y'),
+                    number_format(max(0, $upgraded->balance), 2),
+                ),
+                'replaced' => [
+                    'id' => $membership->id,
+                    'reference' => $membership->reference,
+                    'plan_name' => $membership->plan_name,
+                    'status' => $membership->status->value,
+                    'credit_transferred' => $credit,
+                ],
+            ])
+            ->response()
+            ->setStatusCode(201);
+    }
+
+    /**
+     * GET /api/memberships/{membership}/upgrade-preview
+     *
+     * What the member would pay today, before anything is committed.
+     */
+    public function upgradePreview(Request $request, Membership $membership): JsonResponse
+    {
+        // Validated rather than read straight into findOrFail: a missing
+        // parameter reads as id 0 and comes back as a bare 404, which tells
+        // whoever is wiring the screen up nothing at all.
+        $request->validate([
+            'membership_plan_id' => ['required', 'integer', 'exists:membership_plans,id'],
+            'start_date' => ['nullable', 'date'],
+            'discount' => ['nullable', 'numeric', 'min:0'],
+            'registration_fee' => ['nullable', 'numeric', 'min:0'],
+        ]);
+
+        $plan = MembershipPlan::findOrFail($request->integer('membership_plan_id'));
+
+        return response()->json($this->memberships->upgradePreview($membership, $plan, [
+            'start_date' => $request->string('start_date')->toString() ?: null,
+            'discount' => $request->filled('discount') ? (float) $request->input('discount') : null,
+            'registration_fee' => $request->filled('registration_fee') ? (float) $request->input('registration_fee') : null,
+        ]));
+    }
+
+    /**
+     * POST /api/memberships/{membership}/discount
+     *
+     * SRS 17 - Re-price a term, including one the member has already paid for.
+     *
+     * Gated on PAYMENTS_REFUND, which is the existing permission for "adjust
+     * money that has already been taken" and in the seeded roles sits with
+     * managers rather than the front desk. Discounting a paid membership to
+     * zero and pocketing the difference is the obvious way to steal from a
+     * gym, and MEMBERSHIPS_CREATE - which every receptionist holds - would
+     * not stand in the way of it.
+     */
+    public function discount(Request $request, Membership $membership): JsonResponse
+    {
+        abort_unless($request->user()->can(Permissions::PAYMENTS_REFUND), 403);
+
+        $data = $request->validate([
+            'discount' => ['required', 'numeric', 'min:0'],
+            'reason' => ['nullable', 'string', 'max:255'],
+        ]);
+
+        try {
+            $membership = $this->memberships->applyDiscount(
+                $membership,
+                (float) $data['discount'],
+                $data['reason'] ?? null,
+            );
+        } catch (\InvalidArgumentException|\RuntimeException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        }
+
+        $membership->load(['member:id,full_name,membership_number', 'plan:id,name,code', 'invoices']);
+
+        $credit = $membership->credit_amount;
+
+        return $this->ok(
+            $credit > 0
+                // Said plainly, because the money is now the gym's to return
+                // and nothing else in the interface will chase it.
+                ? sprintf('%s now costs %s. The member has overpaid by %s — refund it from their payments.',
+                    $membership->reference,
+                    number_format((float) $membership->final_amount, 2),
+                    number_format($credit, 2),
+                )
+                : sprintf('%s now costs %s.',
+                    $membership->reference,
+                    number_format((float) $membership->final_amount, 2),
+                ),
+            ['data' => new MembershipResource($membership)],
+        );
+    }
+
     /** POST /api/memberships/{membership}/activate */
     public function activate(Request $request, Membership $membership): JsonResponse
     {

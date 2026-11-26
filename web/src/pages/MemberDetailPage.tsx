@@ -23,6 +23,7 @@ import {
 } from '../components/ui'
 import { MemberDocuments } from '../components/MemberDocuments'
 import { MemberHealth } from '../components/MemberHealth'
+import { CorrectModal, RefundModal } from '../components/PaymentActions'
 import { useConfirm } from '../components/Confirm'
 import { useToast } from '../components/Toast'
 import { PhotoUpload } from '../components/PhotoUpload'
@@ -40,6 +41,7 @@ import type {
   MembershipPlan,
   Paginated,
   Payment,
+  UpgradePreview,
 } from '../lib/types'
 
 type Tab =
@@ -62,6 +64,8 @@ export function MemberDetailPage() {
 
   const [tab, setTab] = useState<Tab>('memberships')
   const [renewing, setRenewing] = useState<Membership | null>(null)
+  const [upgrading, setUpgrading] = useState<Membership | null>(null)
+  const [discounting, setDiscounting] = useState<Membership | null>(null)
   const [selling, setSelling] = useState(false)
   const [paying, setPaying] = useState<Membership | null>(null)
   const [enrolling, setEnrolling] = useState(false)
@@ -73,12 +77,22 @@ export function MemberDetailPage() {
     enabled: !!id,
   })
 
+  /*
+   * Keyed on the prefix alone, deliberately.
+   *
+   * `id` here is the route parameter, a string, while the tabs below are
+   * handed `member.id`, a number — and React Query compares keys
+   * structurally, so ['member-payments', '5'] never matched the tab's
+   * ['member-payments', 5] and those lists were quietly not refreshing. The
+   * schedule key had already been patched with Number() for the same reason.
+   * There is only one member on this screen, so the id buys nothing here.
+   */
   const refresh = () => {
-    queryClient.invalidateQueries({ queryKey: ['member', id] })
-    queryClient.invalidateQueries({ queryKey: ['member-payments', id] })
-    queryClient.invalidateQueries({ queryKey: ['member-invoices', id] })
-    queryClient.invalidateQueries({ queryKey: ['member-attendance', id] })
-    queryClient.invalidateQueries({ queryKey: ['member-schedule', Number(id)] })
+    queryClient.invalidateQueries({ queryKey: ['member'] })
+    queryClient.invalidateQueries({ queryKey: ['member-payments'] })
+    queryClient.invalidateQueries({ queryKey: ['member-invoices'] })
+    queryClient.invalidateQueries({ queryKey: ['member-attendance'] })
+    queryClient.invalidateQueries({ queryKey: ['member-schedule'] })
   }
 
   /**
@@ -278,6 +292,17 @@ export function MemberDetailPage() {
                   />
                 </div>
 
+                {current.credit_amount > 0 && (
+                  // The gym is holding money it no longer has a reason to —
+                  // after a discount on a paid term, or an upgrade to
+                  // something cheaper. Nothing else chases it, so it is said
+                  // here plainly.
+                  <Alert tone="warning">
+                    {money(current.credit_amount)} overpaid on this membership. Refund it from the payments tab, or
+                    leave it standing against the member.
+                  </Alert>
+                )}
+
                 {current.balance > 0 && can(P.paymentsCreate) && (
                   // An already-active membership keeps admitting the member
                   // even with a balance on it — only a PENDING one is gated on
@@ -330,7 +355,13 @@ export function MemberDetailPage() {
             </div>
 
             {tab === 'memberships' && (
-              <MembershipsTab member={member} onRenew={setRenewing} onPay={setPaying} />
+              <MembershipsTab
+                member={member}
+                onRenew={setRenewing}
+                onUpgrade={setUpgrading}
+                onDiscount={setDiscounting}
+                onPay={setPaying}
+              />
             )}
             {tab === 'invoices' && <InvoicesTab memberId={member.id} />}
             {tab === 'payments' && <PaymentsTab memberId={member.id} />}
@@ -354,6 +385,30 @@ export function MemberDetailPage() {
           onDone={(message) => {
             setRenewing(null)
             toast.success('Membership renewed', message)
+            refresh()
+          }}
+        />
+      )}
+
+      {upgrading && (
+        <UpgradeModal
+          membership={upgrading}
+          onClose={() => setUpgrading(null)}
+          onDone={(message) => {
+            setUpgrading(null)
+            toast.success('Membership upgraded', message)
+            refresh()
+          }}
+        />
+      )}
+
+      {discounting && (
+        <DiscountModal
+          membership={discounting}
+          onClose={() => setDiscounting(null)}
+          onDone={(message) => {
+            setDiscounting(null)
+            toast.success('Price updated', message)
             refresh()
           }}
         />
@@ -458,10 +513,14 @@ function Metric({
 function MembershipsTab({
   member,
   onRenew,
+  onUpgrade,
+  onDiscount,
   onPay,
 }: {
   member: Member
   onRenew: (m: Membership) => void
+  onUpgrade: (m: Membership) => void
+  onDiscount: (m: Membership) => void
   onPay: (m: Membership) => void
 }) {
   const { can } = useAuth()
@@ -488,6 +547,7 @@ function MembershipsTab({
             <Td>
               <span className="font-medium">{m.reference}</span>
               {m.renewed_from_id && <span className="block text-xs text-ink-500">renewal</span>}
+              {m.upgraded_from_id && <span className="block text-xs text-ink-500">upgrade</span>}
             </Td>
             <Td>{m.plan_name}</Td>
             <Td>
@@ -514,6 +574,19 @@ function MembershipsTab({
                 {can(P.membershipsRenew) && (
                   <Button size="sm" variant="ghost" onClick={() => onRenew(m)}>
                     Renew
+                  </Button>
+                )}
+                {/* Only a term that is still running can be upgraded — an
+                    expired or cancelled one has nothing left to replace, and
+                    the server refuses it anyway. */}
+                {can(P.membershipsRenew) && (m.status === 'ACTIVE' || m.status === 'PENDING') && (
+                  <Button size="sm" variant="ghost" onClick={() => onUpgrade(m)}>
+                    Upgrade
+                  </Button>
+                )}
+                {can(P.paymentsRefund) && m.status !== 'CANCELLED' && (
+                  <Button size="sm" variant="ghost" onClick={() => onDiscount(m)}>
+                    Discount
                   </Button>
                 )}
               </div>
@@ -602,17 +675,44 @@ function InvoicesTab({ memberId }: { memberId: number }) {
 }
 
 function PaymentsTab({ memberId }: { memberId: number }) {
+  const { can } = useAuth()
+  const toast = useToast()
+  const queryClient = useQueryClient()
+  const [refunding, setRefunding] = useState<Payment | null>(null)
+  const [correcting, setCorrecting] = useState<Payment | null>(null)
+
   const { data, isLoading } = useQuery({
     queryKey: ['member-payments', memberId],
     queryFn: async () => (await api.get<Paginated<Payment>>(`/members/${memberId}/payments`)).data,
   })
 
+  // A correction moves money between terms, so the member's memberships and
+  // their cached current-membership pointer are stale too, not just this list.
+  const afterChange = (message: string) => {
+    toast.success('Payment updated', message)
+
+    /*
+     * Prefix keys, without the id.
+     *
+     * The page keys its member query on the route parameter, which is a
+     * string, while this tab is handed a number — and React Query compares
+     * keys structurally, so ['member', 5] never matches ['member', '5'] and
+     * the header would go on showing the old balance. Matching on the prefix
+     * alone sidesteps the question; there is only ever one member on screen.
+     */
+    queryClient.invalidateQueries({ queryKey: ['member'] })
+    queryClient.invalidateQueries({ queryKey: ['member-payments'] })
+    queryClient.invalidateQueries({ queryKey: ['member-invoices'] })
+    queryClient.invalidateQueries({ queryKey: ['payments'] })
+  }
+
   if (isLoading) return <LoadingBlock />
   if (!data?.data?.length) return <EmptyState title="No payments recorded" />
 
   return (
-    <Table>
-      <thead>
+    <>
+      <Table>
+        <thead>
         <tr>
           <Th>Receipt</Th>
           <Th>Date</Th>
@@ -627,26 +727,80 @@ function PaymentsTab({ memberId }: { memberId: number }) {
           <tr key={payment.id}>
             <Td>
               <span className="font-medium">{payment.receipt_number}</span>
+              {/* A voided or refunded receipt stays on the member's record.
+                  Reception is usually looking at this tab because the member
+                  is disputing something, and a row that quietly vanished is
+                  the one they cannot then explain. */}
+              {(payment.status === 'VOID' || payment.status === 'REFUNDED') && (
+                <span className="ml-1.5">
+                  <StatusBadge status={payment.status} />
+                </span>
+              )}
             </Td>
             <Td>{dateTime(payment.paid_at)}</Td>
             <Td>{payment.payment_type_label}</Td>
             <Td>{payment.method_label}</Td>
             <Td align="right">
-              <span className={payment.is_refund ? 'font-medium text-red-600' : ''}>{money(payment.amount)}</span>
+              <span
+                className={
+                  payment.status === 'VOID'
+                    ? 'text-ink-400 line-through'
+                    : payment.is_refund
+                      ? 'font-medium text-red-600'
+                      : ''
+                }
+              >
+                {money(payment.amount)}
+              </span>
             </Td>
             <Td align="right">
-              <FileButton
-                url={`/payments/${payment.id}/receipt`}
-                filename={`receipt-${payment.receipt_number}.pdf`}
-                variant="ghost"
-              >
-                Receipt
-              </FileButton>
+              <div className="flex justify-end gap-1.5">
+                <FileButton
+                  url={`/payments/${payment.id}/receipt`}
+                  filename={`receipt-${payment.receipt_number}.pdf`}
+                  variant="ghost"
+                >
+                  Receipt
+                </FileButton>
+                {can(P.paymentsRefund) && payment.status !== 'VOID' && (
+                  <Button size="sm" variant="ghost" onClick={() => setCorrecting(payment)}>
+                    Correct
+                  </Button>
+                )}
+                {can(P.paymentsRefund) && !payment.is_refund && payment.status === 'COMPLETED' && (
+                  <Button size="sm" variant="ghost" onClick={() => setRefunding(payment)}>
+                    Refund
+                  </Button>
+                )}
+              </div>
             </Td>
           </tr>
         ))}
-      </tbody>
-    </Table>
+        </tbody>
+      </Table>
+
+      {refunding && (
+        <RefundModal
+          payment={refunding}
+          onClose={() => setRefunding(null)}
+          onDone={(message) => {
+            setRefunding(null)
+            afterChange(message)
+          }}
+        />
+      )}
+
+      {correcting && (
+        <CorrectModal
+          payment={correcting}
+          onClose={() => setCorrecting(null)}
+          onDone={(message) => {
+            setCorrecting(null)
+            afterChange(message)
+          }}
+        />
+      )}
+    </>
   )
 }
 
@@ -1224,6 +1378,248 @@ function RenewModal({
             </div>
           )
         )}
+      </div>
+    </Modal>
+  )
+}
+
+/**
+ * Move a member onto a different package part-way through a term.
+ *
+ * Not the same as renewing. A renewal starts where the current term ends; an
+ * upgrade replaces a term that is still running and carries everything paid
+ * for it onto the new one. The figures all come from the server's own
+ * preview, so what reception quotes is what will be written.
+ */
+function UpgradeModal({
+  membership,
+  onClose,
+  onDone,
+}: {
+  membership: Membership
+  onClose: () => void
+  onDone: (message: string) => void
+}) {
+  const [chosenPlanId, setPlanId] = useState<string>('')
+  const [error, setError] = useState<string | null>(null)
+
+  const { data: plans } = useQuery({
+    queryKey: ['plans'],
+    queryFn: async () => (await api.get<{ data: MembershipPlan[] }>('/membership-plans')).data.data,
+  })
+
+  /*
+   * Default to the first package that is not the one they are already on:
+   * upgrading to the same plan is almost always a mis-click.
+   *
+   * Derived during render rather than written into state from an effect,
+   * which would render once with nothing selected and again with the
+   * default — and briefly fire the preview query for the wrong plan.
+   */
+  const fallback = plans?.find((p) => p.id !== membership.membership_plan_id) ?? plans?.[0]
+  const planId = chosenPlanId || (fallback ? String(fallback.id) : '')
+
+  const { data: preview, isFetching } = useQuery({
+    enabled: Boolean(planId),
+    queryKey: ['upgrade-preview', membership.id, planId],
+    queryFn: async () =>
+      (
+        await api.get<UpgradePreview>(`/memberships/${membership.id}/upgrade-preview`, {
+          params: { membership_plan_id: planId },
+        })
+      ).data,
+  })
+
+  const upgrade = useMutation({
+    mutationFn: async () =>
+      (await api.post(`/memberships/${membership.id}/upgrade`, { membership_plan_id: Number(planId) })).data,
+    onSuccess: (result: { message: string }) => onDone(result.message),
+    onError: (err) => setError(errorMessage(err)),
+  })
+
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title="Upgrade package"
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button loading={upgrade.isPending} disabled={!planId} onClick={() => upgrade.mutate()}>
+            Confirm upgrade
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-4">
+        {error && <Alert>{error}</Alert>}
+
+        <p className="text-sm text-ink-600">
+          Currently on <strong>{membership.plan_name}</strong> until <strong>{date(membership.end_date)}</strong>.
+          Everything paid for it comes off the new package.
+        </p>
+
+        <Field label="New package">
+          <Select value={planId} onChange={(e) => setPlanId(e.target.value)}>
+            {plans?.map((plan) => (
+              <option key={plan.id} value={plan.id}>
+                {plan.name} — {plan.duration_label} — {money(plan.price)}
+              </option>
+            ))}
+          </Select>
+        </Field>
+
+        {isFetching ? (
+          <LoadingBlock label="Working out the credit…" />
+        ) : (
+          preview && (
+            <div className="rounded-lg border border-ink-200 bg-ink-50 p-4 text-sm">
+              <div className="flex justify-between py-1">
+                <span className="text-ink-500">New period</span>
+                <span className="font-medium">
+                  {date(preview.start_date)} – {date(preview.end_date)}
+                </span>
+              </div>
+              <div className="flex justify-between py-1">
+                <span className="text-ink-500">Package price</span>
+                <span className="tabular">{money(preview.price)}</span>
+              </div>
+              {preview.discount > 0 && (
+                <div className="flex justify-between py-1">
+                  <span className="text-ink-500">Discount</span>
+                  <span className="tabular">− {money(preview.discount)}</span>
+                </div>
+              )}
+              <div className="flex justify-between py-1 text-emerald-700">
+                <span>Credit from {preview.replaces.plan_name}</span>
+                <span className="tabular">− {money(preview.credit_from_current)}</span>
+              </div>
+              <div className="mt-1 flex justify-between border-t border-ink-200 pt-2 font-semibold">
+                <span>To pay today</span>
+                <span className="tabular">{money(preview.amount_due)}</span>
+              </div>
+
+              {preview.refund_due > 0 && (
+                <p className="mt-2 text-xs text-amber-700">
+                  The new package costs less than has already been paid. {money(preview.refund_due)} will be owed
+                  back to the member — refund it from their payments.
+                </p>
+              )}
+
+              <p className="mt-2 text-xs text-ink-500">
+                {preview.replaces.reference} will be closed as upgraded. The receipts already issued against it are
+                kept.
+              </p>
+            </div>
+          )
+        )}
+      </div>
+    </Modal>
+  )
+}
+
+/**
+ * Change the price of a term, including one already paid for.
+ *
+ * Only the price moves; the payment ledger is untouched. If the member has
+ * already paid more than the new price, the difference becomes a credit the
+ * gym owes them, and the modal says so rather than leaving reception to work
+ * it out from a negative balance.
+ */
+function DiscountModal({
+  membership,
+  onClose,
+  onDone,
+}: {
+  membership: Membership
+  onClose: () => void
+  onDone: (message: string) => void
+}) {
+  const [discount, setDiscount] = useState(String(membership.discount || ''))
+  const [reason, setReason] = useState('')
+  const [error, setError] = useState<string | null>(null)
+
+  const value = Number(discount) || 0
+  const newTotal = Math.max(0, membership.price - value) + membership.registration_fee
+  const overpaid = Math.max(0, membership.paid_amount - newTotal)
+  const tooLarge = value > membership.price
+
+  const save = useMutation({
+    mutationFn: async () =>
+      (
+        await api.post(`/memberships/${membership.id}/discount`, {
+          discount: value,
+          reason: reason.trim() || undefined,
+        })
+      ).data,
+    onSuccess: (result: { message: string }) => onDone(result.message),
+    onError: (err) => setError(errorMessage(err)),
+  })
+
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title="Discount membership"
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button loading={save.isPending} disabled={tooLarge} onClick={() => save.mutate()}>
+            Apply discount
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-4">
+        {error && <Alert>{error}</Alert>}
+
+        <p className="text-sm text-ink-600">
+          {membership.reference} — {membership.plan_name}, priced at {money(membership.price)}.
+        </p>
+
+        <Field
+          label="Discount"
+          error={tooLarge ? `More than the ${money(membership.price)} this package costs.` : undefined}
+        >
+          <Input
+            type="number"
+            min={0}
+            step="0.01"
+            value={discount}
+            onChange={(e) => setDiscount(e.target.value)}
+          />
+        </Field>
+
+        <Field label="Reason" hint="Kept on the membership so the price can be explained later.">
+          <Input value={reason} onChange={(e) => setReason(e.target.value)} maxLength={255} />
+        </Field>
+
+        <div className="rounded-lg border border-ink-200 bg-ink-50 p-4 text-sm">
+          <div className="flex justify-between py-1">
+            <span className="text-ink-500">New total</span>
+            <span className="tabular font-medium">{money(newTotal)}</span>
+          </div>
+          <div className="flex justify-between py-1">
+            <span className="text-ink-500">Already paid</span>
+            <span className="tabular">{money(membership.paid_amount)}</span>
+          </div>
+
+          {overpaid > 0 ? (
+            <p className="mt-2 text-xs text-amber-700">
+              The member has already paid more than this. {money(overpaid)} will be owed back — refund it from their
+              payments, or leave it standing against the membership.
+            </p>
+          ) : (
+            <div className="mt-1 flex justify-between border-t border-ink-200 pt-2 font-semibold">
+              <span>Still to pay</span>
+              <span className="tabular">{money(Math.max(0, newTotal - membership.paid_amount))}</span>
+            </div>
+          )}
+        </div>
       </div>
     </Modal>
   )

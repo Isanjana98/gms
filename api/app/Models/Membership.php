@@ -17,8 +17,8 @@ use Illuminate\Database\Eloquent\SoftDeletes;
 
 /** SRS 5 / 6 - One purchased term of a membership plan. */
 #[Fillable([
-    'branch_id', 'member_id', 'membership_plan_id', 'renewed_from_id', 'reference',
-    'plan_name', 'start_date', 'end_date', 'grace_days', 'price', 'discount',
+    'branch_id', 'member_id', 'membership_plan_id', 'renewed_from_id', 'upgraded_from_id',
+    'reference', 'plan_name', 'start_date', 'end_date', 'grace_days', 'price', 'discount',
     'registration_fee', 'final_amount', 'paid_amount', 'payment_status', 'status',
     'activated_at', 'notes', 'created_by',
 ])]
@@ -66,6 +66,18 @@ class Membership extends Model
         return $this->hasOne(self::class, 'renewed_from_id');
     }
 
+    /** The term this one replaced on an upgrade, if any (SRS 6). */
+    public function upgradedFrom(): BelongsTo
+    {
+        return $this->belongsTo(self::class, 'upgraded_from_id');
+    }
+
+    /** The term that replaced this one on an upgrade, if it was upgraded. */
+    public function upgrade(): HasOne
+    {
+        return $this->hasOne(self::class, 'upgraded_from_id');
+    }
+
     public function payments(): HasMany
     {
         return $this->hasMany(Payment::class);
@@ -107,6 +119,20 @@ class Membership extends Model
     public function getBalanceAttribute(): float
     {
         return round((float) $this->final_amount - (float) $this->paid_amount, 2);
+    }
+
+    /**
+     * Money on this term over and above what it costs.
+     *
+     * Arises when a discount is applied after the member has already paid:
+     * the price drops, the ledger does not, and the difference is owed back.
+     * Derived rather than stored, so it cannot drift from the two figures it
+     * is the difference between — and so that a later payment or refund
+     * updates it with no extra bookkeeping.
+     */
+    public function getCreditAmountAttribute(): float
+    {
+        return round(max(0, -$this->balance), 2);
     }
 
     public function getIsExpiredAttribute(): bool

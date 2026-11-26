@@ -120,6 +120,9 @@ _SRS §5, §6_
 | POST | `/api/memberships/{membership}/activate` | `memberships.create` |
 | POST | `/api/memberships/{membership}/renew` | `memberships.renew` |
 | GET | `/api/memberships/{membership}/renewal-preview` | `memberships.view` |
+| POST | `/api/memberships/{membership}/upgrade` | `memberships.renew` |
+| GET | `/api/memberships/{membership}/upgrade-preview` | `memberships.view` |
+| POST | `/api/memberships/{membership}/discount` | `payments.refund` |
 | POST | `/api/memberships/{membership}/suspend` | `memberships.cancel` |
 
 ## Payments & refunds
@@ -133,6 +136,10 @@ _SRS §17_
 | GET | `/api/payments/{payment}` | `payments.view` |
 | GET | `/api/payments/{payment}/receipt` | `payments.view` |
 | POST | `/api/payments/{payment}/refund` | `payments.refund` |
+| PATCH | `/api/payments/{payment}` | `payments.refund` |
+| POST | `/api/payments/{payment}/correct-amount` | `payments.refund` |
+| POST | `/api/payments/{payment}/void` | `payments.refund` |
+| POST | `/api/payments/{payment}/reassign` | `payments.refund` |
 
 ## Invoices & receipts
 
@@ -468,6 +475,68 @@ because a refused entry is a normal result the desk needs a message for:
 Quotes the dates and price of a renewal before committing, so the figures
 reception reads out are the figures that will be written. The rules live on the
 server only.
+
+### Correcting a payment
+
+There is **no DELETE**, and the amount is **not** editable in place. A receipt
+number that simply stops existing, or a figure that can be overwritten after
+the member has been handed the paper, is the shape a covered-up theft leaves.
+Four endpoints instead, all behind `payments.refund` — the existing permission
+for "adjust money that has already been taken", which in the seeded roles sits
+with managers rather than the front desk.
+
+| Mistake | Endpoint | What it does |
+|---|---|---|
+| Method, date or reference wrong | `PATCH /api/payments/{payment}` | Edits in place. Nothing about the money changed, so no total is re-derived. Old and new values land in the audit log. `amount` sent here is ignored. |
+| Amount keyed wrongly | `POST .../correct-amount` | Voids the receipt and issues a new one at the right figure, inheriting the original's method and **date** — stamping it today would move a payment between reporting periods to fix a typo. Not recorded as a refund: no money went back. |
+| Entered twice, or against the wrong screen | `POST .../void` | Marks it `VOID`. The row stays visible with its reason; it stops counting everywhere. `reason` is required. Voiding a refund restores the payment it reversed to `COMPLETED`. |
+| Credited to the wrong member or term | `POST .../reassign` | Moves it. **Both** ends are re-settled — the membership the money left is short by it, and nothing else would notice. The invoice follows the membership. |
+
+`VOID` is deliberately distinct from `REFUNDED`. A refund says money was taken
+and handed back, and belongs in the day's figures twice. A void says it was
+never taken at all.
+
+Refused: correcting a `CREDIT_TRANSFER` (half of a matched pair written by an
+upgrade — voiding one side leaves the money in neither term), voiding a payment
+that has refunds against it, and correcting anything already void.
+
+### `POST /api/memberships/{membership}/upgrade`
+
+Moves the member onto a different package part-way through a term. Unlike a
+renewal, which begins where the current term ends, an upgrade **replaces** a
+term that is still running: the old one is closed as `CANCELLED` with a reason
+naming its replacement, and the new one carries `upgraded_from_id`.
+
+Everything the member paid for the old term moves onto the new one — the whole
+of it, not the unused share. This is the "take a month, and the month comes off
+the annual price" offer, and it is a commercial decision, not a calculation.
+
+The money moves as a matched pair of `CREDIT_TRANSFER` ledger rows, one negative
+on the old term and one positive on the new, rather than by re-pointing the
+original payment: the receipt the member is holding has to stay in the ledger
+exactly as it was printed. The pair sums to nothing and is excluded from
+revenue reporting, because no cash crossed the counter.
+
+Upgrading to something cheaper than has already been paid is allowed. The new
+term is then overpaid and the difference shows as `credit_amount` for reception
+to refund.
+
+`GET .../upgrade-preview` quotes `credit_from_current`, `amount_due` and
+`refund_due` before anything is committed.
+
+### `POST /api/memberships/{membership}/discount`
+
+Re-prices a term, **including one that has already been paid for**. Only the
+price moves; the payment ledger is not touched, because nothing about what the
+member handed over has changed. A term that was paid in full therefore becomes
+overpaid, and the difference surfaces as `credit_amount` — refund it, or leave
+it standing against the membership. The invoice follows the new price; a joining
+fee and anything added by hand are left alone.
+
+Gated on `payments.refund`, not a membership permission. Discounting a paid
+membership to zero and pocketing the difference is the obvious way to steal from
+a gym, and `memberships.create` — which every receptionist holds — would not
+stand in the way of it.
 
 ### `POST /api/biometric/sync`
 

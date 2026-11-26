@@ -67,6 +67,44 @@ class InvoiceService
     }
 
     /**
+     * SRS 18 - Push a repriced membership term onto the invoice that bills it.
+     *
+     * Only the line for the term itself is rewritten. A joining fee, or
+     * anything reception has added by hand, is left alone: the price of the
+     * membership changed, not the price of everything on the document.
+     *
+     * A cancelled invoice is skipped. Its totals are a record of something
+     * that was voided, and editing them would quietly rewrite history for a
+     * document somebody may already be holding.
+     */
+    public function syncMembershipPricing(Membership $membership): void
+    {
+        $membership->load('invoices.items');
+
+        foreach ($membership->invoices as $invoice) {
+            if ($invoice->status === 'CANCELLED') {
+                continue;
+            }
+
+            $line = $invoice->items->first(
+                fn ($item) => in_array($item->item_type, ['MEMBERSHIP', 'RENEWAL'], true),
+            );
+
+            if ($line === null) {
+                continue;
+            }
+
+            $line->forceFill([
+                'unit_price' => $membership->price,
+                'discount' => $membership->discount,
+                'line_total' => round((float) $membership->price - (float) $membership->discount, 2),
+            ])->save();
+
+            $this->recalculate($invoice->load('items'));
+        }
+    }
+
+    /**
      * Recompute totals from the line items and the payment ledger.
      *
      * Totals are always derived, never incremented in place: an invoice whose

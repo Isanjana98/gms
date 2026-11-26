@@ -12,6 +12,16 @@ enum PaymentType: string
     case OTHER = 'OTHER';
     case REFUND = 'REFUND';
 
+    /**
+     * Money carried from one membership to another when a member upgrades.
+     *
+     * Always written as a matched pair that sums to nothing: a negative row
+     * leaving the term being replaced and a positive row arriving on the new
+     * one. No cash crosses the counter, so a day's takings must not count it
+     * — see Payment::scopeCash().
+     */
+    case CREDIT_TRANSFER = 'CREDIT_TRANSFER';
+
     public function label(): string
     {
         return ucwords(strtolower(str_replace('_', ' ', $this->name)));

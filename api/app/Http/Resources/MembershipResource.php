@@ -17,6 +17,7 @@ class MembershipResource extends JsonResource
             'member_id' => $this->member_id,
             'membership_plan_id' => $this->membership_plan_id,
             'renewed_from_id' => $this->renewed_from_id,
+            'upgraded_from_id' => $this->upgraded_from_id,
             'reference' => $this->reference,
             'plan_name' => $this->plan_name,
 
@@ -33,6 +34,11 @@ class MembershipResource extends JsonResource
             'final_amount' => (float) $this->final_amount,
             'paid_amount' => (float) $this->paid_amount,
             'balance' => $this->balance,
+            // Money held on this term over and above its price, after a
+            // discount was applied to something already paid for, or an
+            // upgrade carried more across than the new term costs. The
+            // interface shows it so nobody has to notice a negative balance.
+            'credit_amount' => $this->credit_amount,
 
             'payment_status' => $this->payment_status->value,
             'status' => $this->status->value,
