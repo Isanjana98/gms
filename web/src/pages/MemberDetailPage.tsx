@@ -23,7 +23,7 @@ import {
 } from '../components/ui'
 import { MemberDocuments } from '../components/MemberDocuments'
 import { MemberHealth } from '../components/MemberHealth'
-import { CorrectModal, RefundModal } from '../components/PaymentActions'
+import { canCorrect, canRefund, CorrectModal, RefundModal } from '../components/PaymentActions'
 import { useConfirm } from '../components/Confirm'
 import { useToast } from '../components/Toast'
 import { PhotoUpload } from '../components/PhotoUpload'
@@ -762,12 +762,12 @@ function PaymentsTab({ memberId }: { memberId: number }) {
                 >
                   Receipt
                 </FileButton>
-                {can(P.paymentsRefund) && payment.status !== 'VOID' && (
+                {can(P.paymentsRefund) && canCorrect(payment) && (
                   <Button size="sm" variant="ghost" onClick={() => setCorrecting(payment)}>
                     Correct
                   </Button>
                 )}
-                {can(P.paymentsRefund) && !payment.is_refund && payment.status === 'COMPLETED' && (
+                {can(P.paymentsRefund) && canRefund(payment) && (
                   <Button size="sm" variant="ghost" onClick={() => setRefunding(payment)}>
                     Refund
                   </Button>

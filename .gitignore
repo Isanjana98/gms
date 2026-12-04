@@ -18,6 +18,12 @@
 .env.*
 !.env.example
 
+# web/.env.production is the exception: it holds one build setting, the path
+# the panel is served from, and no credential. It has to be tracked - the
+# build is wrong without it, and wrong in a way that produces a blank page
+# rather than an error, so a fresh clone must not have to know to recreate it.
+!/web/.env.production
+
 # ------------------------------------------------------------- build output
 #
 # Release archives are 13 MB each and are rebuilt from source by

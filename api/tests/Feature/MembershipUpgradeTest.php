@@ -398,4 +398,60 @@ class MembershipUpgradeTest extends TestCase
             ->assertJsonPath('data.credit_amount', 1500)
             ->assertJsonPath('data.final_amount', 3500);
     }
+
+    #[Test]
+    public function a_credit_transfer_cannot_be_refunded(): void
+    {
+        /*
+         * The hole this closes: an upgraded member's money appears twice in
+         * the ledger - once as the receipt they were handed, and once as the
+         * transfer carrying it onto the new term. Both were refundable, both
+         * defensibly so on their own, and refunding each in turn pays back
+         * double what was ever collected while leaving the books balanced,
+         * because the transfer pair nets to nothing.
+         */
+        $member = $this->member();
+        $monthly = app(MembershipService::class)->create($member, $this->plan(['price' => 5000]));
+        app(PaymentService::class)->record($member, ['amount' => 5000, 'membership_id' => $monthly->id]);
+
+        $annual = $this->plan(['name' => 'Annual', 'price' => 50000, 'duration_value' => 12]);
+        app(MembershipService::class)->upgrade($monthly->refresh(), $annual);
+
+        $transfers = Payment::where('payment_type', PaymentType::CREDIT_TRANSFER)->get();
+        $this->assertCount(2, $transfers, 'the upgrade should write a matched pair');
+
+        foreach ($transfers as $transfer) {
+            try {
+                app(PaymentService::class)->refund($transfer, 100);
+                $this->fail("Receipt {$transfer->receipt_number} was refundable and should not have been.");
+            } catch (\InvalidArgumentException $e) {
+                $this->assertStringContainsString('credit transfer', $e->getMessage());
+            }
+        }
+
+        // The original receipt is still refundable: that is where the money
+        // actually came in, and it is the one reception should reach for.
+        $original = Payment::where('payment_type', PaymentType::MEMBERSHIP)->firstOrFail();
+        $refund = app(PaymentService::class)->refund($original, 5000, 'Member left');
+
+        $this->assertSame(-5000.0, (float) $refund->amount);
+    }
+
+    #[Test]
+    public function a_credit_transfer_cannot_be_voided(): void
+    {
+        // Voiding one half of the pair would leave the money in neither term.
+        $member = $this->member();
+        $monthly = app(MembershipService::class)->create($member, $this->plan(['price' => 5000]));
+        app(PaymentService::class)->record($member, ['amount' => 5000, 'membership_id' => $monthly->id]);
+
+        $annual = $this->plan(['name' => 'Annual', 'price' => 50000, 'duration_value' => 12]);
+        app(MembershipService::class)->upgrade($monthly->refresh(), $annual);
+
+        $transfer = Payment::where('payment_type', PaymentType::CREDIT_TRANSFER)->firstOrFail();
+
+        $this->expectException(\InvalidArgumentException::class);
+
+        app(PaymentService::class)->void($transfer, 'Testing');
+    }
 }

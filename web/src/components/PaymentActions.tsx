@@ -14,6 +14,26 @@ import type { MemberSummary, Membership, Paginated, Payment } from '../lib/types
  * the member is standing in front of them.
  */
 
+/**
+ * A credit transfer is half of a matched pair written by an upgrade, and
+ * neither half can be put right on its own.
+ *
+ * Voiding one side would leave the money in neither membership. Refunding the
+ * incoming side would hand back cash the gym never took: that row is the
+ * member's own earlier payment arriving on a new term, and the receipt they
+ * were actually handed is still in the ledger with a Refund button of its
+ * own. PaymentService refuses both, so a button here is a button that can
+ * only produce an error message.
+ */
+const isCreditTransfer = (payment: Payment) => payment.payment_type === 'CREDIT_TRANSFER'
+
+/** Whether the Correct action applies to this row. Mirrors PaymentService::guardCorrectable(). */
+export const canCorrect = (payment: Payment) => payment.status !== 'VOID' && !isCreditTransfer(payment)
+
+/** Whether the Refund action applies. A void row has no money left to return. */
+export const canRefund = (payment: Payment) =>
+  payment.status === 'COMPLETED' && !payment.is_refund && !isCreditTransfer(payment)
+
 export function RefundModal({
   payment,
   onClose,

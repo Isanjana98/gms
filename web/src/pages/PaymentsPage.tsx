@@ -17,7 +17,7 @@ import {
   Td,
   Th,
 } from '../components/ui'
-import { CorrectModal, RefundModal } from '../components/PaymentActions'
+import { canCorrect, canRefund, CorrectModal, RefundModal } from '../components/PaymentActions'
 import { Pager, RecordCard, RecordList } from '../components/RecordList'
 import { api, errorMessage } from '../lib/api'
 import { P, useAuth } from '../lib/auth'
@@ -129,12 +129,12 @@ export function PaymentsPage() {
                       >
                         Receipt
                       </FileButton>
-                      {can(P.paymentsRefund) && payment.status !== 'VOID' && (
+                      {can(P.paymentsRefund) && canCorrect(payment) && (
                         <Button size="sm" variant="ghost" onClick={() => setCorrecting(payment)}>
                           Correct
                         </Button>
                       )}
-                      {can(P.paymentsRefund) && !payment.is_refund && payment.status === 'COMPLETED' && (
+                      {can(P.paymentsRefund) && canRefund(payment) && (
                         <Button size="sm" variant="ghost" onClick={() => setRefunding(payment)}>
                           Refund
                         </Button>
@@ -198,12 +198,12 @@ export function PaymentsPage() {
                         >
                           Receipt
                         </FileButton>
-                        {can(P.paymentsRefund) && payment.status !== 'VOID' && (
+                        {can(P.paymentsRefund) && canCorrect(payment) && (
                           <Button size="sm" variant="ghost" onClick={() => setCorrecting(payment)}>
                             Correct
                           </Button>
                         )}
-                        {can(P.paymentsRefund) && !payment.is_refund && payment.status === 'COMPLETED' && (
+                        {can(P.paymentsRefund) && canRefund(payment) && (
                           <Button size="sm" variant="ghost" onClick={() => setRefunding(payment)}>
                             Refund
                           </Button>

@@ -31,6 +31,20 @@ export const api = axios.create({
 })
 
 /**
+ * Where the sign-in screen actually lives, as a URL the browser can be sent to.
+ *
+ * The panel is not served from the document root in production - Laravel owns
+ * `/` for the public website, so the build sets ADMIN_BASE=/admin/ and the
+ * router takes its basename from the same value. A route the router calls
+ * `/login` is therefore `/admin/login` to the browser, and sending it to a
+ * hardcoded `/login` lands on the public site, which has no such page and
+ * answers 404. Derived from BASE_URL so the two can never disagree: it is `/`
+ * in development, where a bare `/login` happens to be right, and that is
+ * exactly why the mistake survived local testing.
+ */
+const LOGIN_PATH = `${import.meta.env.BASE_URL.replace(/\/$/, '')}/login`
+
+/**
  * A 401 means the session is gone, expired, or was ended for inactivity — so
  * send the user to sign in. Done here rather than in each screen: otherwise
  * every query would need to handle the same case, and one that forgot would
@@ -57,10 +71,10 @@ api.interceptors.response.use(
      */
     const isSessionProbe = url.startsWith('/auth/me') || url.startsWith('/auth/login')
 
-    if ((status === 401 || status === 419) && !isSessionProbe && !window.location.pathname.startsWith('/login')) {
+    if ((status === 401 || status === 419) && !isSessionProbe && !window.location.pathname.startsWith(LOGIN_PATH)) {
       // The server clears the cookie; the reload is what discards the
       // in-memory user so no stale screen is left behind it.
-      window.location.assign('/login?expired=1')
+      window.location.assign(`${LOGIN_PATH}?expired=1`)
     }
 
     return Promise.reject(error)
