@@ -36,6 +36,13 @@ class MembershipService
      */
     public function create(Member $member, MembershipPlan $plan, array $options = []): Membership
     {
+        // A package priced for two people is not two packages. Everything
+        // about the split lives in createShared(); this stays the ordinary
+        // one-member path it has always been.
+        if ((int) $plan->members_covered > 1) {
+            return $this->createShared($member, $plan, $options);
+        }
+
         $membership = $this->numbers->withRetry(fn () => DB::transaction(function () use ($member, $plan, $options) {
             $start = isset($options['start_date'])
                 ? Carbon::parse($options['start_date'])->startOfDay()
@@ -83,6 +90,181 @@ class MembershipService
         $this->pushAccessToReaders($member);
 
         return $membership;
+    }
+
+    /**
+     * SRS 6 - Sell a package that covers more than one member.
+     *
+     * One sale, one price, a term each. A "Couple 3 Months" at 20,000 becomes
+     * two memberships of 10,000, both running the same three months, each on
+     * its own member's record with its own invoice and its own receipts.
+     *
+     * The alternative - one membership carrying both people - was rejected
+     * because every other part of the system reads a membership as one
+     * member's right of entry: the reader sync, the expiry sweep, attendance,
+     * the member's own profile. Two linked terms need none of that rewritten,
+     * and they also answer the question the gym actually asks, which is what
+     * each person has paid.
+     *
+     * What is split and what is not:
+     *
+     *  - `price` is the package price, so it divides between them.
+     *  - `discount` is a discount on the package, so it divides too.
+     *  - `registration_fee` does not. It is a joining fee for a person, and
+     *    two people joining is two of them. A couple plan that should carry
+     *    no joining fee sets the plan's fee to zero.
+     *
+     * The division is done in cents with the odd one given to the first
+     * member, so the two shares always add back to exactly the package price.
+     * Dividing 10,000.01 and leaving each with 5,000.005 to round on its own
+     * would lose or invent a cent, and the gym would be unable to explain a
+     * total that is a cent off the price list.
+     */
+    private function createShared(Member $member, MembershipPlan $plan, array $options = []): Membership
+    {
+        $covers = (int) $plan->members_covered;
+
+        $members = $this->packageMembers($member, $plan, $covers);
+
+        $start = isset($options['start_date'])
+            ? Carbon::parse($options['start_date'])->startOfDay()
+            : today();
+
+        $end = $plan->calculateEndDate($start);
+
+        $prices = $this->splitMoney(round((float) $plan->price, 2), $covers);
+        $discounts = $this->splitMoney(
+            round((float) ($options['discount'] ?? $plan->default_discount), 2),
+            $covers,
+        );
+
+        $registrationFee = round((float) ($options['registration_fee'] ?? $plan->registration_fee), 2);
+
+        $created = $this->numbers->withRetry(fn () => DB::transaction(function () use (
+            $members, $plan, $options, $start, $end, $prices, $discounts, $registrationFee
+        ) {
+            $memberships = [];
+
+            foreach ($members as $i => $each) {
+                $memberships[] = Membership::create([
+                    'branch_id' => $each->branch_id,
+                    'member_id' => $each->id,
+                    'membership_plan_id' => $plan->id,
+                    'reference' => $this->numbers->membershipReference(),
+                    'plan_name' => $plan->name,
+                    'start_date' => $start,
+                    'end_date' => $end,
+                    'grace_days' => $plan->grace_days,
+                    'price' => $prices[$i],
+                    'discount' => $discounts[$i],
+                    'registration_fee' => $registrationFee,
+                    'final_amount' => $this->finalAmount($prices[$i], $discounts[$i], $registrationFee),
+                    'paid_amount' => 0,
+                    'payment_status' => PaymentStatus::UNPAID,
+                    'status' => MembershipStatus::PENDING,
+                    'notes' => $options['notes'] ?? null,
+                    'created_by' => Auth::id(),
+                ]);
+            }
+
+            /*
+             * Link them to each other once they all have ids. Written as a
+             * ring rather than a pair so that a plan covering three or more
+             * still joins up: each points at the next, the last at the first.
+             */
+            foreach ($memberships as $i => $each) {
+                $each->forceFill([
+                    'partner_membership_id' => $memberships[($i + 1) % count($memberships)]->getKey(),
+                ])->save();
+
+                $this->invoices->forMembership($each);
+
+                if ($options['activate'] ?? false) {
+                    $this->activate($each);
+                }
+            }
+
+            foreach ($members as $each) {
+                $this->refreshMemberState($each->refresh());
+            }
+
+            return $memberships;
+        }));
+
+        foreach ($members as $each) {
+            $this->pushAccessToReaders($each->refresh());
+        }
+
+        // The one belonging to the member who was asked for, not whichever
+        // was created first - the caller is showing this to that member.
+        return collect($created)
+            ->first(fn (Membership $m) => (int) $m->member_id === (int) $member->getKey())
+            ->refresh();
+    }
+
+    /**
+     * Who a package covers, starting from the member it is being sold to.
+     *
+     * @return array<int, Member>
+     */
+    private function packageMembers(Member $member, MembershipPlan $plan, int $covers): array
+    {
+        $members = [$member];
+
+        $partner = $member->partner;
+
+        if ($partner !== null) {
+            $members[] = $partner;
+        }
+
+        if (count($members) !== $covers) {
+            /*
+             * Refused rather than quietly sold to one person at half price.
+             * That would leave the gym having taken 10,000 for a 20,000
+             * package with nothing recording the shortfall, and it is the
+             * kind of error nobody finds until the member is standing at the
+             * desk arguing about what they were charged.
+             */
+            throw new \RuntimeException(sprintf(
+                '%s covers %d members and %s has %s. Link the partner on the member\'s profile first.',
+                $plan->name,
+                $covers,
+                $member->full_name,
+                $partner === null ? 'no partner linked' : 'a different number linked',
+            ));
+        }
+
+        foreach ($members as $each) {
+            if ((int) $each->branch_id !== (int) $member->branch_id) {
+                throw new \RuntimeException(
+                    'A shared package cannot span two branches: the members belong to different ones.',
+                );
+            }
+        }
+
+        return $members;
+    }
+
+    /**
+     * Divide an amount of money into whole cents that add back to it exactly.
+     *
+     * @return array<int, float>
+     */
+    private function splitMoney(float $total, int $parts): array
+    {
+        $cents = (int) round($total * 100);
+        $each = intdiv($cents, $parts);
+        $remainder = $cents - ($each * $parts);
+
+        $shares = [];
+
+        for ($i = 0; $i < $parts; $i++) {
+            // The odd cents go to the earliest shares, one each, so the
+            // difference between any two members is never more than a cent.
+            $shares[] = ($each + ($i < $remainder ? 1 : 0)) / 100;
+        }
+
+        return $shares;
     }
 
     /**
@@ -429,6 +611,110 @@ class MembershipService
         $stamp = sprintf('[%s] %s', now()->format('d M Y H:i'), $line);
 
         return trim(trim((string) $notes)."\n".$stamp);
+    }
+
+    /**
+     * Move a term's start and end dates.
+     *
+     * The dates are otherwise set once, when the term is created, from the
+     * plan's duration - and nothing could put them right afterwards. That is
+     * fine until an upgrade starts a month out and cancels the term that was
+     * covering the member until then, or reception picks the wrong start date
+     * on a Monday morning. Both leave somebody paid-up and locked out, with
+     * no way to fix it short of editing the database by hand.
+     *
+     * This does not touch the price. A term that costs what it costs for a
+     * month still costs that when the month moves; charging differently for
+     * the same product because it was entered wrongly is a separate decision,
+     * and `applyDiscount` is where it belongs.
+     *
+     * @param  string  $start  Y-m-d, first day of access
+     * @param  string  $end    Y-m-d, last day before the grace period
+     */
+    public function changePeriod(Membership $membership, string $start, string $end, ?string $reason = null): Membership
+    {
+        if ($membership->status === MembershipStatus::CANCELLED) {
+            throw new \RuntimeException(
+                sprintf('%s is cancelled. Its dates are a record of what happened, not a plan.', $membership->reference),
+            );
+        }
+
+        $from = Carbon::parse($start)->startOfDay();
+        $to = Carbon::parse($end)->startOfDay();
+
+        if ($to->lessThan($from)) {
+            throw new \InvalidArgumentException('A membership cannot end before it starts.');
+        }
+
+        /*
+         * No two live terms may cover the same day.
+         *
+         * This is the rule whose absence produced the mess this method was
+         * written for: a member held a pending renewal and an upgraded term
+         * that both ran 09 Dec - 08 Jan, and their profile showed whichever
+         * of the two sorted first - the unpaid one. Nothing was wrong with
+         * the money; the member simply looked unpaid and was refused entry.
+         *
+         * Grace days count on both sides, because a term that still admits
+         * the member through its grace period is still a term that admits
+         * them, and two of those overlapping is the same ambiguity.
+         */
+        $clash = $membership->member->memberships()
+            ->whereKeyNot($membership->getKey())
+            ->whereNotIn('status', [MembershipStatus::CANCELLED, MembershipStatus::EXPIRED])
+            ->whereDate('start_date', '<=', $to->toDateString())
+            ->whereRaw('DATE_ADD(end_date, INTERVAL grace_days DAY) >= ?', [$from->toDateString()])
+            ->first();
+
+        if ($clash !== null) {
+            throw new \RuntimeException(sprintf(
+                'Those dates overlap %s (%s to %s), which is %s. Cancel it first, or pick dates outside it.',
+                $clash->reference,
+                $clash->start_date->format('d M Y'),
+                $clash->end_date->format('d M Y'),
+                strtolower($clash->status->value),
+            ));
+        }
+
+        $was = sprintf('%s to %s', $membership->start_date->format('d M Y'), $membership->end_date->format('d M Y'));
+
+        DB::transaction(function () use ($membership, $from, $to, $reason, $was) {
+            $membership->forceFill([
+                'start_date' => $from,
+                'end_date' => $to,
+                'notes' => $this->appendNote(
+                    $membership->notes,
+                    sprintf(
+                        'Period changed from %s to %s to %s.%s',
+                        $was,
+                        $from->format('d M Y'),
+                        $to->format('d M Y'),
+                        $reason ? ' '.$reason : '',
+                    ),
+                ),
+            ])->save();
+
+            /*
+             * A paid term whose start date has now arrived should admit the
+             * member. Without this it keeps the PENDING it was given while it
+             * was still in the future, and the one thing the person asked for
+             * - the door opening - does not happen.
+             */
+            if ($membership->status === MembershipStatus::PENDING
+                && $membership->payment_status === PaymentStatus::PAID
+                && ! $from->isAfter(today())) {
+                $membership->forceFill([
+                    'status' => MembershipStatus::ACTIVE,
+                    'activated_at' => $membership->activated_at ?? now(),
+                ])->save();
+            }
+
+            $this->refreshMemberState($membership->member);
+        });
+
+        $this->pushAccessToReaders($membership->member->refresh());
+
+        return $membership->refresh();
     }
 
     /** SRS 32 step 6 - Activate a membership so it admits the member. */

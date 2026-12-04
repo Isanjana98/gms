@@ -35,7 +35,16 @@ class PaymentController extends Controller
                 $request->string('from')->toString(),
                 $request->string('to')->toString(),
             ))
-            ->with(['member:id,full_name,membership_number,photo_path', 'receivedBy:id,name'])
+            ->with([
+                'member:id,full_name,membership_number,photo_path',
+                'receivedBy:id,name',
+                // So a receipt that was half of one handover can say so,
+                // instead of reading as a payment the member made alone.
+                'settledFrom:id,receipt_number,member_id,amount',
+                'settledFrom.member:id,full_name,membership_number',
+                'settledPayments:id,settled_from_payment_id,receipt_number,member_id,amount',
+                'settledPayments.member:id,full_name,membership_number',
+            ])
             ->orderByDesc('paid_at')
             ->paginate($this->perPage($request));
 
@@ -79,7 +88,7 @@ class PaymentController extends Controller
             return response()->json(['message' => $e->getMessage()], 422);
         }
 
-        $payment->load(['member:id,full_name,membership_number', 'receivedBy:id,name']);
+        $payment->load(['member:id,full_name,membership_number', 'receivedBy:id,name', 'settledFrom:id,receipt_number,member_id,amount', 'settledFrom.member:id,full_name,membership_number', 'settledPayments:id,settled_from_payment_id,receipt_number,member_id,amount', 'settledPayments.member:id,full_name,membership_number']);
 
         return (new PaymentResource($payment))
             ->additional(['message' => "Receipt {$payment->receipt_number} recorded."])
@@ -160,7 +169,7 @@ class PaymentController extends Controller
         }
 
         return $this->ok("Receipt {$payment->receipt_number} updated.", [
-            'data' => new PaymentResource($payment->load('member:id,full_name,membership_number', 'receivedBy:id,name')),
+            'data' => new PaymentResource($payment->load('member:id,full_name,membership_number', 'receivedBy:id,name', 'settledFrom:id,receipt_number,member_id,amount', 'settledFrom.member:id,full_name,membership_number', 'settledPayments:id,settled_from_payment_id,receipt_number,member_id,amount', 'settledPayments.member:id,full_name,membership_number')),
         ]);
     }
 

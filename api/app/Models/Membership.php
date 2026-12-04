@@ -18,6 +18,7 @@ use Illuminate\Database\Eloquent\SoftDeletes;
 /** SRS 5 / 6 - One purchased term of a membership plan. */
 #[Fillable([
     'branch_id', 'member_id', 'membership_plan_id', 'renewed_from_id', 'upgraded_from_id',
+    'partner_membership_id',
     'reference', 'plan_name', 'start_date', 'end_date', 'grace_days', 'price', 'discount',
     'registration_fee', 'final_amount', 'paid_amount', 'payment_status', 'status',
     'activated_at', 'notes', 'created_by',
@@ -47,6 +48,17 @@ class Membership extends Model
     public function member(): BelongsTo
     {
         return $this->belongsTo(Member::class);
+    }
+
+    /**
+     * The other half of a package sold to two people at once.
+     *
+     * Mutual: each side points at the other, because a couple has no primary
+     * member and nothing should have to decide which of them it is.
+     */
+    public function partnerMembership(): BelongsTo
+    {
+        return $this->belongsTo(self::class, 'partner_membership_id');
     }
 
     public function plan(): BelongsTo

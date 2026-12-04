@@ -140,6 +140,7 @@ function PlanModal({
     duration_value: String(plan?.duration_value ?? 1),
     duration_unit: plan?.duration_unit ?? 'MONTH',
     price: String(plan?.price ?? ''),
+    members_covered: String(plan?.members_covered ?? 1),
     default_discount: String(plan?.default_discount ?? 0),
     registration_fee: String(plan?.registration_fee ?? 0),
     grace_days: String(plan?.grace_days ?? 0),
@@ -154,6 +155,7 @@ function PlanModal({
         ...form,
         duration_value: Number(form.duration_value),
         price: Number(form.price),
+        members_covered: Number(form.members_covered),
         default_discount: Number(form.default_discount),
         registration_fee: Number(form.registration_fee),
         grace_days: Number(form.grace_days),
@@ -221,6 +223,25 @@ function PlanModal({
 
           <Field label="Price" required error={errors.price}>
             <Input type="number" step="0.01" min="0" value={String(form.price)} onChange={set('price')} required />
+          </Field>
+
+          <Field
+            label="Members covered"
+            error={errors.members_covered}
+            hint={
+              Number(form.members_covered) > 1
+                ? `A package price. Selling it creates a membership for each partner at ${money(
+                    Number(form.price || 0) / Number(form.members_covered),
+                  )}, and the member must have a partner linked.`
+                : 'One person. Set it to 2 for a couple package.'
+            }
+          >
+            <Select value={String(form.members_covered)} onChange={set('members_covered')}>
+              <option value="1">1 — ordinary plan</option>
+              <option value="2">2 — couple</option>
+              <option value="3">3</option>
+              <option value="4">4</option>
+            </Select>
           </Field>
 
           <Field label="Joining fee" error={errors.registration_fee} hint="Charged on the first membership only.">

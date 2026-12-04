@@ -77,6 +77,20 @@
             <td>{{ $payment->reference }}</td>
         </tr>
     @endif
+    {{--
+        A couple package is one price handed over once, but it is receipted
+        against each member so their membership's paid amount is right and a
+        refund knows whose money goes back. Printed without this line, the
+        carried half is a receipt in somebody's name for money they never
+        handed over, and they are the one holding it.
+    --}}
+    @if ($payment->settled_from_payment_id && $payment->settledFrom)
+        <tr>
+            <td class="label">Paid by</td>
+            <td>{{ $payment->settledFrom->member?->full_name ?? 'their partner' }}<br>
+                <span class="muted">part of {{ $currency }} {{ number_format((float) $payment->settledFrom->amount + (float) $payment->amount, 2) }} received on {{ $payment->settledFrom->receipt_number }}</span></td>
+        </tr>
+    @endif
     <tr>
         <td class="label">Received by</td>
         <td>{{ $payment->receivedBy?->name ?? '—' }}</td>

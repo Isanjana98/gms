@@ -123,6 +123,7 @@ _SRS §5, §6_
 | POST | `/api/memberships/{membership}/upgrade` | `memberships.renew` |
 | GET | `/api/memberships/{membership}/upgrade-preview` | `memberships.view` |
 | POST | `/api/memberships/{membership}/discount` | `payments.refund` |
+| POST | `/api/memberships/{membership}/period` | `memberships.renew` **and** `payments.refund` |
 | POST | `/api/memberships/{membership}/suspend` | `memberships.cancel` |
 
 ## Payments & refunds
@@ -537,6 +538,42 @@ Gated on `payments.refund`, not a membership permission. Discounting a paid
 membership to zero and pocketing the difference is the obvious way to steal from
 a gym, and `memberships.create` — which every receptionist holds — would not
 stand in the way of it.
+
+### `POST /api/memberships/{membership}/period`
+
+Moves a term's `start_date` and `end_date`. Everything else about a membership
+can be changed through some endpoint; the dates were set once at creation, from
+the plan's duration, and nothing could put them right afterwards.
+
+That mattered because an upgrade starting next month cancels the term covering
+the member until then, which leaves somebody paid up and locked out — and
+because a start date picked wrongly at the counter was uncorrectable.
+
+The price does not move. A month costs what a month costs wherever it sits in
+the calendar; re-pricing is `/discount`.
+
+Two rules are enforced, both returning `422` with the reason:
+
+- **No two live terms may cover the same day**, grace days included. This is
+  the rule whose absence produced the original fault: a member held a pending
+  renewal and an upgraded term over the same dates, and their profile showed
+  whichever sorted first — the unpaid one. Cancelled and expired terms are
+  ignored, and the term being moved does not clash with itself.
+- **A cancelled term cannot be moved.** Its dates record what happened.
+
+A term that is paid in full and whose start date has now arrived is activated
+in the same transaction. Without that it keeps the `PENDING` it was given while
+still in the future, and the one thing the caller wanted — the door opening —
+does not happen. An unpaid term is never activated by moving its dates.
+
+Needs **both** `memberships.renew` and `payments.refund`. Either alone is too
+broad: extending a term hands out access nobody paid for, so reception — who
+hold `renew` — should not do it unsupervised, and an accountant, who holds
+`refund`, has no business moving dates on a gym membership at all. In the
+seeded roles that leaves gym administrators and above.
+
+The member's cached access state is recomputed and the readers are told, as
+with every other membership change.
 
 ### `POST /api/biometric/sync`
 

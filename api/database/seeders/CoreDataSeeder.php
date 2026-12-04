@@ -224,6 +224,18 @@ class CoreDataSeeder extends Seeder
                 'label' => 'Expiring soon window (days)',
                 'description' => 'How far ahead the dashboard and renewal prompts look for memberships about to lapse.',
             ],
+            [
+                'group' => 'biometric',
+                'key' => 'biometric.push_validity_period',
+                'value' => '1',
+                'type' => 'boolean',
+                'label' => 'Write the expiry date onto the fingerprint readers',
+                'description' => 'When on, each reader is told the date a member stops being allowed in, so '
+                    .'it refuses them by itself even if this system or the internet is down. When off, the '
+                    .'reader is only told whether a member may come in, so a reader nobody can reach keeps '
+                    .'admitting people whose memberships ran out. Leave on unless a reader is frequently '
+                    .'unreachable, where it could refuse someone who has just paid until the two agree again.',
+            ],
         ];
 
         foreach ($settings as $setting) {

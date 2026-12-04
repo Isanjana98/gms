@@ -101,6 +101,17 @@ class MembershipPlanController extends Controller
             'duration_value' => ['required', 'integer', 'min:1', 'max:120'],
             'duration_unit' => ['required', Rule::in(['DAY', 'WEEK', 'MONTH', 'YEAR'])],
             'price' => ['required', 'numeric', 'min:0'],
+            /*
+             * How many members one sale of this plan covers. 1 is an ordinary
+             * plan; 2 is a couple package, whose `price` is then the price of
+             * the package and not the price per person.
+             *
+             * Capped at 4 rather than left open: beyond that it is a
+             * corporate or family arrangement that wants its own billing, and
+             * a plan quietly set to 40 would divide a price into pennies with
+             * nothing to suggest it had happened.
+             */
+            'members_covered' => ['nullable', 'integer', 'min:1', 'max:4'],
             'default_discount' => ['nullable', 'numeric', 'min:0', 'lte:price'],
             'registration_fee' => ['nullable', 'numeric', 'min:0'],
             'grace_days' => ['nullable', 'integer', 'min:0', 'max:90'],

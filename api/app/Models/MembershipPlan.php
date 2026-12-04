@@ -14,7 +14,7 @@ use Illuminate\Database\Eloquent\SoftDeletes;
 /** SRS 5 - A sellable membership package. */
 #[Fillable([
     'branch_id', 'code', 'name', 'description', 'duration_value', 'duration_unit',
-    'price', 'default_discount', 'registration_fee', 'grace_days', 'is_active', 'sort_order',
+    'price', 'members_covered', 'default_discount', 'registration_fee', 'grace_days', 'is_active', 'sort_order',
 ])]
 class MembershipPlan extends Model
 {
@@ -27,6 +27,7 @@ class MembershipPlan extends Model
             'default_discount' => 'decimal:2',
             'registration_fee' => 'decimal:2',
             'duration_value' => 'integer',
+            'members_covered' => 'integer',
             'grace_days' => 'integer',
             'is_active' => 'boolean',
         ];

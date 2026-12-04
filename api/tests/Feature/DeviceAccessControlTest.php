@@ -11,6 +11,7 @@ use App\Services\Biometric\AccessControlService;
 use App\Services\Biometric\DTO\DeviceUser;
 use App\Services\Biometric\EnrollmentService;
 use App\Services\MembershipService;
+use App\Services\PaymentService;
 use App\Support\Permissions;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use PHPUnit\Framework\Attributes\Test;
@@ -79,6 +80,18 @@ class DeviceAccessControlTest extends TestCase
         $member->refresh();
     }
 
+    /** Two members linked as partners, as the member screen links them. */
+    private function couple(): array
+    {
+        $one = $this->member(['full_name' => 'Hasini']);
+        $two = $this->member(['full_name' => 'Malsha']);
+
+        $one->forceFill(['partner_member_id' => $two->id])->save();
+        $two->forceFill(['partner_member_id' => $one->id])->save();
+
+        return [$one->refresh(), $two->refresh()];
+    }
+
     private function mapping(Member $member, string $id, int $fingerprints = 2): BiometricUser
     {
         return BiometricUser::create([
@@ -90,6 +103,11 @@ class DeviceAccessControlTest extends TestCase
             'fingerprint_count' => $fingerprints,
             'sync_status' => 'SYNCED',
             'is_active' => true,
+            // A reader that is genuinely up to date holds the member's expiry
+            // date as well as the flag. Leaving this null would describe a
+            // reader that has never been told when the member runs out, which
+            // is a different situation and has its own test below.
+            'access_valid_until' => $member->currentMembership?->access_until,
             'verified_at' => $fingerprints > 0 ? now() : null,
         ]);
     }
@@ -416,5 +434,613 @@ class DeviceAccessControlTest extends TestCase
             false,
             FakeDeviceDriver::$upsertedWith[0]['enabled'],
         );
+    }
+
+    /* --------------------------------------------- the nightly chain */
+
+    #[Test]
+    public function the_nightly_pair_of_commands_locks_an_expired_member_out(): void
+    {
+        /*
+         * The two scheduled commands as the server runs them, in order and
+         * with nothing in between. This is the whole of SRS item 2: nobody
+         * touches anything, the term runs out overnight, and the finger stops
+         * working.
+         *
+         * Ordering is the point. Run the sync first and the membership has
+         * not been marked expired yet, so the reader keeps admitting them for
+         * another day.
+         */
+        $member = $this->activeMember();
+        $mapping = $this->mapping($member, '501');
+
+        // Let the term run out without touching anything else - exactly what
+        // the passage of a night does.
+        $member->currentMembership->forceFill([
+            'start_date' => today()->subDays(40),
+            'end_date' => today()->subDays(1),
+        ])->save();
+
+        $this->assertTrue($mapping->refresh()->access_enabled, 'admitted before the term ran out');
+
+        $this->artisan('memberships:expire')->assertSuccessful();
+        $this->artisan('biometric:sync-access')->assertSuccessful();
+
+        $this->assertSame(
+            MembershipStatus::EXPIRED,
+            $member->currentMembership()->first()?->status ?? $member->memberships()->latest('id')->first()->status,
+        );
+        $this->assertFalse($mapping->refresh()->access_enabled, 'the reader was told');
+        $this->assertSame(['id' => '501', 'enabled' => false], FakeDeviceDriver::$upsertedWith[0]);
+        $this->assertSame([], FakeDeviceDriver::$deleted, 'the fingerprint survives');
+    }
+
+    #[Test]
+    public function the_sync_alone_locks_them_out_even_if_the_expiry_sweep_never_ran(): void
+    {
+        /*
+         * Belt and braces, and worth having: whether a member may come in is
+         * derived from the dates on their term, not from the EXPIRED label.
+         * So a night when the expiry sweep fails - or a cron entry that was
+         * never added - still does not leave a lapsed member walking in.
+         */
+        $member = $this->activeMember();
+        $mapping = $this->mapping($member, '502');
+
+        $member->currentMembership->forceFill([
+            'start_date' => today()->subDays(40),
+            'end_date' => today()->subDays(1),
+        ])->save();
+
+        $this->artisan('biometric:sync-access')->assertSuccessful();
+
+        $this->assertFalse($mapping->refresh()->access_enabled);
+    }
+
+    #[Test]
+    public function a_grace_period_keeps_the_door_open_until_it_runs_out(): void
+    {
+        // Expiry is not the same day as lock-out when a plan grants grace
+        // days, and the reader has to follow the same rule reception quotes.
+        $member = $this->member();
+        app(MembershipService::class)->create($member, $this->plan(['grace_days' => 5]), ['activate' => true]);
+        $mapping = $this->mapping($member->refresh(), '503');
+
+        $member->currentMembership->forceFill([
+            'start_date' => today()->subDays(40),
+            'end_date' => today()->subDays(2),
+        ])->save();
+
+        // Two days past the end date, three of the five grace days left.
+        $this->artisan('biometric:sync-access')->assertSuccessful();
+        $this->assertTrue($mapping->refresh()->access_enabled, 'still inside the grace period');
+
+        $member->currentMembership->forceFill(['end_date' => today()->subDays(6)])->save();
+
+        $this->artisan('biometric:sync-access')->assertSuccessful();
+        $this->assertFalse($mapping->refresh()->access_enabled, 'grace has run out');
+    }
+
+    #[Test]
+    public function paying_for_a_couple_package_in_one_go_opens_the_door_for_both(): void
+    {
+        /*
+         * The partner's term is PENDING until the money lands, and a PENDING
+         * term does not open the door. One payment covers the package, so
+         * both fingers have to start working on it - without reception
+         * knowing to go and do anything to the second member.
+         */
+        [$one, $two] = $this->couple();
+
+        $mine = app(MembershipService::class)->create($one, $this->plan([
+            'code' => 'DEVCOUPLE',
+            'price' => 20000,
+            'members_covered' => 2,
+        ]));
+
+        $hers = $this->mapping($one->refresh(), '601');
+        $his = $this->mapping($two->refresh(), '602');
+
+        app(AccessControlService::class)->syncMember($one->refresh());
+        app(AccessControlService::class)->syncMember($two->refresh());
+
+        $this->assertFalse($hers->refresh()->access_enabled, 'unpaid, so no entry');
+        $this->assertFalse($his->refresh()->access_enabled, 'unpaid, so no entry');
+
+        app(PaymentService::class)->record($one, [
+            'amount' => 20000,
+            'membership_id' => $mine->id,
+        ]);
+
+        $this->assertTrue($hers->refresh()->access_enabled, 'the member who paid');
+        $this->assertTrue($his->refresh()->access_enabled, 'and the partner they paid for');
+    }
+
+    /* ------------------------------- the expiry date on the device itself */
+
+    #[Test]
+    public function the_reader_is_told_when_the_member_runs_out(): void
+    {
+        /*
+         * The difference between a reader that is told who may come in and
+         * one that knows when they stop being allowed. Only the second keeps
+         * a lapsed member out through a network outage, a dead cron entry, or
+         * this application being down altogether - which is the whole of SRS
+         * item 2 as the gym asked for it.
+         */
+        $member = $this->member();
+        app(MembershipService::class)->create($member, $this->plan(['grace_days' => 0]), ['activate' => true]);
+        $member->refresh();
+
+        BiometricUser::create([
+            'member_id' => $member->id,
+            'device_id' => $this->device->id,
+            'biometric_user_id' => '701',
+            'enrollment_status' => 'ENROLLED',
+            'fingerprint_count' => 2,
+            'sync_status' => 'SYNCED',
+            'is_active' => true,
+            // Never been told a date: every member enrolled before this
+            // existed looks like this.
+            'access_valid_until' => null,
+        ]);
+
+        app(AccessControlService::class)->syncMember($member->refresh());
+
+        $expiry = $member->currentMembership->access_until;
+
+        $this->assertSame(
+            $expiry->endOfDay()->format('Y-m-d\TH:i:s'),
+            FakeDeviceDriver::$validityPushed[0]['valid_to'],
+        );
+    }
+
+    #[Test]
+    public function the_date_written_is_the_one_reception_quotes(): void
+    {
+        /*
+         * access_until, not end_date: the end date plus the plan's grace
+         * days. A device that locked somebody out on their end date while
+         * this system still admitted them would be a contradiction nobody
+         * could explain to a member standing at the turnstile.
+         */
+        $member = $this->member();
+        app(MembershipService::class)->create($member, $this->plan(['grace_days' => 5]), ['activate' => true]);
+        $member->refresh();
+
+        $this->mapping($member, '702');
+        $membership = $member->currentMembership;
+
+        $this->assertTrue(
+            $membership->access_until->isSameDay($membership->end_date->copy()->addDays(5)),
+            'grace days are part of access_until',
+        );
+
+        // Move the term so the sweep has something to send.
+        $membership->forceFill(['end_date' => $membership->end_date->copy()->addMonth()])->save();
+
+        app(AccessControlService::class)->syncMember($member->refresh());
+
+        $this->assertSame(
+            $member->refresh()->currentMembership->access_until->endOfDay()->format('Y-m-d\TH:i:s'),
+            FakeDeviceDriver::$validityPushed[0]['valid_to'],
+        );
+    }
+
+    #[Test]
+    public function a_renewal_rewrites_the_date_even_though_nothing_else_changed(): void
+    {
+        /*
+         * The case the flag alone cannot see, and the reason this needs a
+         * column of its own. A member renews in good standing: admitted
+         * before, admitted after, enabled both times. On the flag alone the
+         * sweep finds nothing to do, says nothing to the reader, and the
+         * member is refused on their old expiry date by a device nobody told.
+         */
+        $member = $this->activeMember();
+        $mapping = $this->mapping($member, '703');
+
+        $before = $mapping->access_valid_until;
+
+        FakeDeviceDriver::$upsertedWith = [];
+        FakeDeviceDriver::$validityPushed = [];
+
+        app(MembershipService::class)->renew($member->currentMembership, null, ['activate' => true]);
+
+        $after = $mapping->refresh()->access_valid_until;
+
+        $this->assertTrue($after->greaterThan($before), 'the stored date moved with the renewal');
+        $this->assertNotSame([], FakeDeviceDriver::$validityPushed, 'and the reader was actually told');
+        $this->assertTrue($mapping->access_enabled, 'still admitted either way - which is the point');
+    }
+
+    #[Test]
+    public function a_second_sweep_with_the_same_dates_says_nothing(): void
+    {
+        // The date is now part of what gets compared, so it must not become a
+        // reason to rewrite every user record on a small terminal nightly.
+        $member = $this->activeMember();
+        $this->mapping($member, '704');
+
+        app(AccessControlService::class)->syncMember($member->refresh());
+
+        FakeDeviceDriver::$upsertedWith = [];
+
+        $this->assertSame(0, app(AccessControlService::class)->syncMember($member->refresh()));
+        $this->assertSame([], FakeDeviceDriver::$upsertedWith);
+    }
+
+    #[Test]
+    public function a_member_who_may_not_come_in_is_disabled_rather_than_dated(): void
+    {
+        /*
+         * Two mechanisms saying the same thing is one of them waiting to
+         * drift. Where the member is refused outright the flag carries it,
+         * and no date is sent.
+         */
+        $member = $this->activeMember();
+        $mapping = $this->mapping($member, '705');
+
+        $this->lapse($member);
+
+        app(AccessControlService::class)->syncMember($member->refresh());
+
+        $this->assertFalse($mapping->refresh()->access_enabled);
+        $this->assertNull($mapping->access_valid_until);
+        $this->assertNull(FakeDeviceDriver::$validityPushed[0]['valid_to']);
+    }
+
+    #[Test]
+    public function the_date_can_be_turned_off_and_the_flag_carries_expiry_alone(): void
+    {
+        /*
+         * The opposite failure is real and is the gym's call, not ours. With
+         * the date on, a renewal that cannot reach the reader refuses a
+         * member who has paid. With it off, a reader nobody can reach goes on
+         * admitting people whose memberships ran out. Which mistake costs
+         * more is a decision for whoever runs the gym, so it is a setting.
+         */
+        config(['gms.biometric.push_validity_period' => false]);
+
+        $member = $this->member();
+        app(MembershipService::class)->create($member, $this->plan(), ['activate' => true]);
+        $member->refresh();
+
+        BiometricUser::create([
+            'member_id' => $member->id,
+            'device_id' => $this->device->id,
+            'biometric_user_id' => '706',
+            'enrollment_status' => 'ENROLLED',
+            'fingerprint_count' => 2,
+            'sync_status' => 'SYNCED',
+            'is_active' => true,
+            'access_valid_until' => null,
+        ]);
+
+        // Admitted, no date ever sent, and nothing to say - so the reader is
+        // left alone entirely.
+        $this->assertSame(0, app(AccessControlService::class)->syncMember($member->refresh()));
+        $this->assertSame([], FakeDeviceDriver::$validityPushed);
+    }
+
+    #[Test]
+    public function renewing_early_extends_the_date_to_the_end_of_the_new_term(): void
+    {
+        /*
+         * The trap in writing a date onto hardware, and the reason this is
+         * not simply `currentMembership->access_until`.
+         *
+         * A member who renews in advance holds two live terms: the one
+         * running now and the one that starts when it ends. Send the current
+         * term's expiry and the reader locks them out the day the first
+         * finishes - paid up, nothing wrong anywhere, and nobody finds out
+         * until they are standing at the turnstile, because the device is
+         * only talked to when something changes.
+         */
+        $member = $this->activeMember();
+        $mapping = $this->mapping($member, '707');
+
+        $current = $member->currentMembership;
+        $renewal = app(MembershipService::class)->renew($current->refresh(), null, ['activate' => true]);
+
+        $this->assertTrue(
+            $renewal->start_date->greaterThan($current->end_date),
+            'the renewal starts after the current term, which is what makes this a trap',
+        );
+
+        $this->assertTrue(
+            $mapping->refresh()->access_valid_until->isSameDay($renewal->access_until),
+            'the reader holds the end of the LAST term, not the one running today',
+        );
+    }
+
+    #[Test]
+    public function a_renewal_nobody_paid_for_does_not_extend_the_date(): void
+    {
+        // SRS 32: a term begins at payment. A renewal written up at the desk
+        // and left unpaid is PENDING, and the reader must not be told the
+        // member is good for another three months on the strength of it.
+        $member = $this->activeMember();
+        $mapping = $this->mapping($member, '708');
+
+        $before = $mapping->access_valid_until;
+
+        app(MembershipService::class)->renew($member->currentMembership);
+
+        $this->assertTrue(
+            $mapping->refresh()->access_valid_until->isSameDay($before),
+            'unpaid, so nothing moved',
+        );
+    }
+
+    /* ------------------------------------------ pushing on demand */
+
+    #[Test]
+    public function uploading_users_does_not_re_admit_everybody(): void
+    {
+        /*
+         * This was a real hole. "Read users"'s sibling, the user upload path,
+         * built its own device record by hand - and the defaults are
+         * `enable: true` with a ten-year validity window. One press
+         * re-admitted every lapsed member on the reader and wiped the expiry
+         * dates off it, silently undoing the access control, with a green
+         * toast saying it had worked.
+         */
+        $member = $this->activeMember();
+        $mapping = $this->mapping($member, '801');
+
+        $this->lapse($member);
+        app(AccessControlService::class)->syncMember($member->refresh());
+
+        $this->assertFalse($mapping->refresh()->access_enabled);
+
+        FakeDeviceDriver::$upsertedWith = [];
+        $mapping->forceFill(['sync_status' => 'PENDING'])->save();
+
+        app(\App\Services\Biometric\BiometricSyncService::class)->syncUsersUp($this->device);
+
+        $this->assertSame(
+            ['id' => '801', 'enabled' => false],
+            FakeDeviceDriver::$upsertedWith[0],
+            'the upload must not switch a lapsed member back on',
+        );
+        $this->assertFalse($mapping->refresh()->access_enabled);
+    }
+
+    #[Test]
+    public function reception_can_push_access_to_every_reader_on_demand(): void
+    {
+        // The nightly sweep is quiet by design. Somebody who has just turned
+        // expiry dates on should not have to wait until 00:30 to find out
+        // whether the readers took them.
+        $member = $this->activeMember();
+        $mapping = $this->mapping($member, '802');
+
+        // A reader that has been factory reset: it holds nothing, and nothing
+        // in this system knows that.
+        $mapping->forceFill(['access_valid_until' => null])->save();
+
+        $this->actingAs($this->admin())
+            ->postJson('/api/biometric/access/push')
+            ->assertOk()
+            ->assertJsonPath('changed', 1)
+            ->assertJsonPath('failed', 0);
+
+        $this->assertNotNull($mapping->refresh()->access_valid_until);
+    }
+
+    #[Test]
+    public function pushing_again_reports_that_everything_was_already_right(): void
+    {
+        // Pressing it twice must not look like it did something.
+        $member = $this->activeMember();
+        $this->mapping($member, '803');
+
+        app(AccessControlService::class)->syncMember($member->refresh());
+
+        $this->actingAs($this->admin())
+            ->postJson('/api/biometric/access/push')
+            ->assertOk()
+            ->assertJsonPath('changed', 0)
+            ->assertJsonPath('message', '1 member(s) checked. Every reader was already up to date.');
+    }
+
+    #[Test]
+    public function a_forced_push_rewrites_a_reader_that_already_looks_right(): void
+    {
+        /*
+         * The case no ordinary sweep can see. A reader is replaced or factory
+         * reset: it holds nothing, this system believes it holds everything,
+         * and because nothing has "changed" the sweep will never say a word
+         * to it again.
+         */
+        $member = $this->activeMember();
+        $this->mapping($member, '804');
+
+        app(AccessControlService::class)->syncMember($member->refresh());
+        FakeDeviceDriver::$upsertedWith = [];
+
+        $this->actingAs($this->admin())
+            ->postJson('/api/biometric/access/push', ['device_id' => $this->device->id, 'force' => true])
+            ->assertOk()
+            ->assertJsonPath('changed', 1);
+
+        $this->assertSame(['id' => '804', 'enabled' => true], FakeDeviceDriver::$upsertedWith[0]);
+    }
+
+    #[Test]
+    public function a_reader_that_could_not_be_reached_is_not_reported_as_success(): void
+    {
+        // 207, not 200. Some took it and some did not, and a plain success
+        // would have somebody walk away from a reader still admitting a
+        // member who left in March.
+        $member = $this->activeMember();
+        $this->mapping($member, '805');
+
+        $this->lapse($member);
+        FakeDeviceDriver::$throwOnUpsertFor = '805';
+
+        $this->actingAs($this->admin())
+            ->postJson('/api/biometric/access/push')
+            ->assertStatus(207)
+            ->assertJsonPath('failed', 1);
+    }
+
+    #[Test]
+    public function pushing_access_needs_the_sync_permission(): void
+    {
+        $member = $this->activeMember();
+        $this->mapping($member, '806');
+
+        $this->actingAs($this->userWithRole(Permissions::ROLE_TRAINER))
+            ->postJson('/api/biometric/access/push')
+            ->assertForbidden();
+    }
+
+    /* --------------------------- surviving a gym's worth of members */
+
+    /** @return list<\App\Models\Member> */
+    private function enrolled(int $count): array
+    {
+        $members = [];
+
+        for ($i = 0; $i < $count; $i++) {
+            $member = $this->member(['full_name' => "Member {$i}"]);
+            app(MembershipService::class)->create($member, $this->plan(), ['activate' => true]);
+            $this->mapping($member->refresh(), (string) (900 + $i));
+            $members[] = $member;
+        }
+
+        FakeDeviceDriver::reset();
+        config(['gms.biometric.drivers.fake' => FakeDeviceDriver::class]);
+
+        return $members;
+    }
+
+    #[Test]
+    public function a_push_that_runs_out_of_time_says_where_it_got_to(): void
+    {
+        /*
+         * The bug this is here for: the first version of the button walked
+         * every member on every reader inline and was cut off by Cloudflare
+         * at 100 seconds with a 524 and no body - having done an unknown
+         * amount of the work. The worst possible outcome, because nobody
+         * could tell what had landed and what had not.
+         */
+        $members = $this->enrolled(4);
+
+        // Each reader call costs something, as a real one does.
+        FakeDeviceDriver::$upsertDelay = 0.05;
+
+        foreach ($members as $member) {
+            BiometricUser::where('member_id', $member->id)->update(['access_valid_until' => null]);
+        }
+
+        $first = app(AccessControlService::class)->syncAll(null, false, null, 0.06);
+
+        $this->assertFalse($first['done'], 'it should have stopped early');
+        $this->assertNotNull($first['last_id'], 'and said where');
+        $this->assertLessThan(4, $first['checked']);
+
+        // Resuming from the cursor finishes the rest - nothing skipped,
+        // nothing done twice.
+        FakeDeviceDriver::$upsertDelay = 0.0;
+        $second = app(AccessControlService::class)->syncAll(null, false, $first['last_id']);
+
+        $this->assertTrue($second['done']);
+        $this->assertSame(4, $first['checked'] + $second['checked']);
+    }
+
+    #[Test]
+    public function the_nightly_sweep_has_no_time_limit(): void
+    {
+        // Nothing is waiting on it at half past midnight, and a nightly run
+        // that silently stopped half way would be the worst of both.
+        $this->enrolled(3);
+
+        $result = app(AccessControlService::class)->syncAll();
+
+        $this->assertTrue($result['done']);
+        $this->assertSame(3, $result['checked']);
+    }
+
+    #[Test]
+    public function a_reader_that_has_stopped_answering_is_given_up_on(): void
+    {
+        /*
+         * The other half of the 524. A reader that is off takes the full HTTP
+         * timeout to admit it - fifteen seconds, once per member. Three
+         * hundred members behind one unplugged terminal is over an hour of
+         * waiting, and the sweep never reaches the readers that are working.
+         */
+        $this->enrolled(10);
+        FakeDeviceDriver::$upsertAlwaysFails = true;
+
+        $result = app(AccessControlService::class)->syncAll(null, true);
+
+        $this->assertSame(3, $result['failed'], 'three strikes and it stops asking');
+        $this->assertSame(3, $result['checked'], 'the other seven were never attempted');
+        $this->assertSame([$this->device->name], $result['unreachable']);
+        $this->assertTrue($result['done']);
+    }
+
+    #[Test]
+    public function a_reader_that_answers_again_is_not_held_against_it(): void
+    {
+        // Two failures and then a success must not count toward the third
+        // strike, or an intermittent network would retire a working reader.
+        $members = $this->enrolled(5);
+
+        FakeDeviceDriver::$throwOnUpsertFor = (string) (900 + 0);
+
+        $result = app(AccessControlService::class)->syncAll(null, true);
+
+        $this->assertSame(1, $result['failed']);
+        $this->assertSame(5, $result['checked'], 'it kept going');
+        $this->assertSame([], $result['unreachable']);
+        $this->assertNotEmpty($members);
+    }
+
+    #[Test]
+    public function the_endpoint_hands_back_a_cursor_and_the_caller_finishes_the_job(): void
+    {
+        // What the browser actually does, end to end.
+        $this->enrolled(4);
+        FakeDeviceDriver::$upsertDelay = 0.0;
+
+        $response = $this->actingAs($this->admin())
+            ->postJson('/api/biometric/access/push', ['force' => true])
+            ->assertOk();
+
+        // Nothing here is slow, so one slice covers it - but the shape the
+        // browser loops on has to be there either way.
+        $this->assertTrue($response->json('done'));
+        $this->assertSame(4, $response->json('checked'));
+        $this->assertNotNull($response->json('cursor'));
+
+        // Resuming past the end is harmless and reports nothing left.
+        $this->actingAs($this->admin())
+            ->postJson('/api/biometric/access/push', ['cursor' => $response->json('cursor')])
+            ->assertOk()
+            ->assertJsonPath('done', true)
+            ->assertJsonPath('checked', 0);
+    }
+
+    #[Test]
+    public function an_unreachable_reader_is_named_rather_than_counted(): void
+    {
+        // "3 failed" sends somebody to look at every device. A name sends
+        // them to the one that is actually off.
+        $this->enrolled(6);
+        FakeDeviceDriver::$upsertAlwaysFails = true;
+
+        $this->actingAs($this->admin())
+            ->postJson('/api/biometric/access/push', ['force' => true])
+            ->assertStatus(207)
+            ->assertJsonPath('unreachable', [$this->device->name])
+            // Not "every reader was already up to date" - nothing was
+            // updated because nothing could be reached, and saying that as
+            // reassurance is the opposite of what happened.
+            ->assertJsonFragment(['message' => "3 member(s) checked, none updated. Gave up on {$this->device->name} - check it is switched on and reachable."]);
     }
 }

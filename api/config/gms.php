@@ -75,6 +75,28 @@ return [
         // Shared secret the device's HTTP event notification must present.
         'push_token' => env('BIOMETRIC_PUSH_TOKEN'),
 
+        /*
+         * Write each member's real expiry date onto the reader, so the device
+         * refuses a lapsed member by itself.
+         *
+         * ON (the default): the terminal enforces expiry on its own, through
+         * a network outage, a dead cron entry, or this application being down
+         * altogether. The cost is the opposite failure - if a renewal cannot
+         * reach the reader, a member who has paid is refused at the door
+         * until it can. Grace days absorb most of that, and reception can
+         * always open the door from the Devices page.
+         *
+         * OFF: the device is given a far horizon and expiry is carried only
+         * by the enable flag, which this system sets. Nobody who has paid is
+         * ever refused by a stale date - but a reader nobody can reach goes
+         * on admitting people whose memberships ran out, indefinitely.
+         *
+         * Which way round is right depends on which mistake costs the gym
+         * more. It is a setting rather than a decision taken here, and can be
+         * changed on the Settings page without a deployment.
+         */
+        'push_validity_period' => env('BIOMETRIC_PUSH_VALIDITY_PERIOD', true),
+
         // Each pull re-requests this much time before the high-water mark.
         // Readers buffer events and can report one a few seconds late; without
         // the overlap those events are never seen again. Re-reading them is

@@ -30,7 +30,7 @@ import { PhotoUpload } from '../components/PhotoUpload'
 import { WeeklySchedule, type ScheduleDay, type ScheduleExercise } from '../components/WeeklySchedule'
 import { api, errorMessage, fieldErrors } from '../lib/api'
 import { P, useAuth } from '../lib/auth'
-import { date, dateTime, duration, expiryLabel, money, relative, time } from '../lib/format'
+import { date, dateTime, duration, expiryLabel, money, relative, time, todayIso } from '../lib/format'
 import type {
   Attendance,
   BiometricDevice,
@@ -66,6 +66,7 @@ export function MemberDetailPage() {
   const [renewing, setRenewing] = useState<Membership | null>(null)
   const [upgrading, setUpgrading] = useState<Membership | null>(null)
   const [discounting, setDiscounting] = useState<Membership | null>(null)
+  const [redating, setRedating] = useState<Membership | null>(null)
   const [selling, setSelling] = useState(false)
   const [paying, setPaying] = useState<Membership | null>(null)
   const [enrolling, setEnrolling] = useState(false)
@@ -277,8 +278,47 @@ export function MemberDetailPage() {
                   </div>
                 </div>
 
+                {current.package && (
+                  // Both numbers, deliberately. The metrics below are this
+                  // member's half, because that is what their invoice is for
+                  // and what their payments settle. But the couple was quoted
+                  // one price and will hand it over once, so the price of the
+                  // package is said first and said plainly - a screen that
+                  // only ever shows the half invites reception to collect it
+                  // twice.
+                  <div className="rounded-lg border border-brand-200 bg-brand-50 px-3.5 py-3 text-sm">
+                    <p className="font-medium text-brand-900">
+                      Couple package · {money(current.package.total_amount)} for both members
+                    </p>
+                    <p className="mt-0.5 text-brand-800">
+                      Shared with{' '}
+                      {current.package.partner_name ? (
+                        <Link
+                          to={`/members/${current.package.partner_member_id}`}
+                          className="font-medium underline"
+                        >
+                          {current.package.partner_name}
+                        </Link>
+                      ) : (
+                        'their partner'
+                      )}{' '}
+                      ({current.package.reference}). The figures below are this member's share of it —{' '}
+                      {money(current.final_amount)}.
+                    </p>
+                    {current.package.total_paid < current.package.total_amount && (
+                      <p className="mt-1 text-brand-800">
+                        {money(current.package.total_amount - current.package.total_paid)} still owed on the package.
+                        One payment of the whole amount settles both halves; it does not have to be taken twice.
+                      </p>
+                    )}
+                  </div>
+                )}
+
                 <div className="grid gap-3 sm:grid-cols-4">
-                  <Metric label="Value" value={money(current.final_amount)} />
+                  <Metric
+                    label={current.package ? 'Their share' : 'Value'}
+                    value={money(current.final_amount)}
+                  />
                   <Metric label="Paid" value={money(current.paid_amount)} />
                   <Metric
                     label="Balance"
@@ -360,6 +400,7 @@ export function MemberDetailPage() {
                 onRenew={setRenewing}
                 onUpgrade={setUpgrading}
                 onDiscount={setDiscounting}
+                onRedate={setRedating}
                 onPay={setPaying}
               />
             )}
@@ -414,9 +455,21 @@ export function MemberDetailPage() {
         />
       )}
 
+      {redating && (
+        <PeriodModal
+          membership={redating}
+          onClose={() => setRedating(null)}
+          onDone={(message) => {
+            setRedating(null)
+            toast.success('Dates changed', message)
+            refresh()
+          }}
+        />
+      )}
+
       {selling && (
         <SellMembershipModal
-          memberId={member.id}
+          member={member}
           onClose={() => setSelling(false)}
           onDone={(message) => {
             setSelling(false)
@@ -515,12 +568,14 @@ function MembershipsTab({
   onRenew,
   onUpgrade,
   onDiscount,
+  onRedate,
   onPay,
 }: {
   member: Member
   onRenew: (m: Membership) => void
   onUpgrade: (m: Membership) => void
   onDiscount: (m: Membership) => void
+  onRedate: (m: Membership) => void
   onPay: (m: Membership) => void
 }) {
   const { can } = useAuth()
@@ -548,13 +603,19 @@ function MembershipsTab({
               <span className="font-medium">{m.reference}</span>
               {m.renewed_from_id && <span className="block text-xs text-ink-500">renewal</span>}
               {m.upgraded_from_id && <span className="block text-xs text-ink-500">upgrade</span>}
+              {m.package && <span className="block text-xs text-ink-500">half of a couple package</span>}
             </Td>
             <Td>{m.plan_name}</Td>
             <Td>
               <span className="block text-sm">{date(m.start_date)}</span>
               <span className="block text-xs text-ink-500">to {date(m.end_date)}</span>
             </Td>
-            <Td align="right">{money(m.final_amount)}</Td>
+            <Td align="right">
+              {money(m.final_amount)}
+              {m.package && (
+                <span className="block text-xs text-ink-500">{money(m.package.total_amount)} the pair</span>
+              )}
+            </Td>
             <Td align="right">
               <span className={m.balance > 0 ? 'font-medium text-red-600' : 'text-ink-500'}>{money(m.balance)}</span>
             </Td>
@@ -587,6 +648,14 @@ function MembershipsTab({
                 {can(P.paymentsRefund) && m.status !== 'CANCELLED' && (
                   <Button size="sm" variant="ghost" onClick={() => onDiscount(m)}>
                     Discount
+                  </Button>
+                )}
+                {/* Both permissions, matching the endpoint: extending a term
+                    gives away access nobody paid for, so it is not reception's
+                    to do. A cancelled term's dates are a record, not a plan. */}
+                {can(P.membershipsRenew) && can(P.paymentsRefund) && m.status !== 'CANCELLED' && (
+                  <Button size="sm" variant="ghost" onClick={() => onRedate(m)}>
+                    Dates
                   </Button>
                 )}
               </div>
@@ -752,6 +821,20 @@ function PaymentsTab({ memberId }: { memberId: number }) {
               >
                 {money(payment.amount)}
               </span>
+              {/* Half of a couple package. Without this the member's own tab
+                  shows a 10,000 receipt they have no memory of paying, or
+                  omits the fact that the 10,000 they did pay was half of the
+                  20,000 they handed over. */}
+              {payment.counter?.role === 'carried' && (
+                <span className="block text-xs text-ink-500">
+                  paid by {payment.counter.paid_by_name ?? 'their partner'} on {payment.counter.origin_receipt}
+                </span>
+              )}
+              {payment.counter?.role === 'origin' && (
+                <span className="block text-xs text-ink-500">
+                  {money(payment.counter.total_taken)} taken for the package
+                </span>
+              )}
             </Td>
             <Td align="right">
               <div className="flex justify-end gap-1.5">
@@ -1157,14 +1240,16 @@ function ChangeBiometricIdModal({
  * is why the Invoices tab fills in as soon as this is saved.
  */
 function SellMembershipModal({
-  memberId,
+  member,
   onClose,
   onDone,
 }: {
-  memberId: number
+  member: Member
   onClose: () => void
   onDone: (message: string) => void
 }) {
+  const memberId = member.id
+  const partner = member.partner ?? null
   const [planId, setPlanId] = useState('')
   const [startDate, setStartDate] = useState(() => new Date().toISOString().slice(0, 10))
   const [discount, setDiscount] = useState('')
@@ -1179,6 +1264,10 @@ function SellMembershipModal({
   })
 
   const plan = plans?.find((p) => String(p.id) === planId)
+
+  // How many members this package covers. Older API responses predate the
+  // field, so an absent value means the ordinary one-member plan.
+  const covers = Math.max(1, plan?.members_covered ?? 1)
 
   const sell = useMutation({
     mutationFn: async () =>
@@ -1263,12 +1352,38 @@ function SellMembershipModal({
         {plan && (
           <div className="rounded-lg border border-ink-200 bg-ink-50 p-4 text-sm">
             <div className="flex justify-between py-1">
-              <span className="text-ink-500">Package price</span>
+              <span className="text-ink-500">{covers > 1 ? 'Total package' : 'Package price'}</span>
               <span className="font-medium">{money(plan.price)}</span>
             </div>
-            <p className="mt-2 text-xs text-ink-500">
-              The invoice is raised when this is saved. The membership admits the member once it is paid.
-            </p>
+
+            {/* A shared package is the one case where what this member is
+                charged is not the price on the list, so both numbers are
+                shown rather than leaving reception to divide it. */}
+            {covers > 1 && (
+              <>
+                <div className="flex justify-between py-1">
+                  <span className="text-ink-500">{member.full_name}</span>
+                  <span className="tabular font-medium">{money(plan.price / covers)}</span>
+                </div>
+                <div className="flex justify-between py-1">
+                  <span className="text-ink-500">{partner ? partner.full_name : 'Partner'}</span>
+                  <span className="tabular font-medium">{money(plan.price / covers)}</span>
+                </div>
+              </>
+            )}
+
+            {covers > 1 && !partner ? (
+              <p className="mt-2 text-xs text-amber-700">
+                This package covers {covers} members and {member.full_name} has no partner linked. Edit the member and
+                choose a partner first — the package cannot be sold to one person.
+              </p>
+            ) : (
+              <p className="mt-2 text-xs text-ink-500">
+                {covers > 1
+                  ? `Two memberships are created, one each, both running ${plan.duration_label}. Each has its own invoice and is paid separately.`
+                  : 'The invoice is raised when this is saved. The membership admits the member once it is paid.'}
+              </p>
+            )}
           </div>
         )}
       </div>
@@ -1528,6 +1643,135 @@ function UpgradeModal({
  * gym owes them, and the modal says so rather than leaving reception to work
  * it out from a negative balance.
  */
+
+/**
+ * Move a term's start and end dates.
+ *
+ * The only way to put right a membership entered with the wrong dates, or to
+ * close the gap an upgrade leaves when it starts next month and cancels the
+ * term that was covering the member until then.
+ *
+ * It deliberately does not touch the price. A month costs what a month costs
+ * wherever it sits in the calendar, and re-pricing is what Discount is for.
+ */
+function PeriodModal({
+  membership,
+  onClose,
+  onDone,
+}: {
+  membership: Membership
+  onClose: () => void
+  onDone: (message: string) => void
+}) {
+  const [start, setStart] = useState(membership.start_date.slice(0, 10))
+  const [end, setEnd] = useState(membership.end_date.slice(0, 10))
+  const [reason, setReason] = useState('')
+  const [error, setError] = useState<string | null>(null)
+
+  const today = todayIso()
+  const backwards = end < start
+  const unchanged = start === membership.start_date.slice(0, 10) && end === membership.end_date.slice(0, 10)
+
+  /*
+   * How long the term runs, counted inclusively: a membership that starts and
+   * ends on the same day is one day of access, not nought. Shown because the
+   * mistake this screen exists to fix is a date typed a month out, and the
+   * length is where that shows up as an obviously wrong number.
+   */
+  const days =
+    backwards ? 0 : Math.round((Date.parse(end) - Date.parse(start)) / 86_400_000) + 1
+
+  const wasDays =
+    Math.round((Date.parse(membership.end_date) - Date.parse(membership.start_date)) / 86_400_000) + 1
+
+  const save = useMutation({
+    mutationFn: async () =>
+      (
+        await api.post(`/memberships/${membership.id}/period`, {
+          start_date: start,
+          end_date: end,
+          reason: reason.trim() || undefined,
+        })
+      ).data,
+    onSuccess: (result: { message: string }) => onDone(result.message),
+    onError: (err) => setError(errorMessage(err)),
+  })
+
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title="Change membership dates"
+      footer={
+        <>
+          <Button variant="secondary" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button loading={save.isPending} disabled={backwards || unchanged} onClick={() => save.mutate()}>
+            Save dates
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-4">
+        {error && <Alert>{error}</Alert>}
+
+        <p className="text-sm text-ink-600">
+          {membership.reference} — {membership.plan_name}, currently {date(membership.start_date)} to{' '}
+          {date(membership.end_date)} ({wasDays} days).
+        </p>
+
+        <div className="grid grid-cols-2 gap-3">
+          <Field label="Starts">
+            <Input type="date" value={start} onChange={(e) => setStart(e.target.value)} />
+          </Field>
+          <Field label="Ends" error={backwards ? 'Before the start date.' : undefined}>
+            <Input type="date" value={end} onChange={(e) => setEnd(e.target.value)} />
+          </Field>
+        </div>
+
+        <Field label="Reason" hint="Kept on the membership so the change can be explained later.">
+          <Input value={reason} onChange={(e) => setReason(e.target.value)} maxLength={255} />
+        </Field>
+
+        <div className="rounded-lg border border-ink-200 bg-ink-50 p-4 text-sm">
+          <div className="flex justify-between py-1">
+            <span className="text-ink-500">Length</span>
+            <span className="tabular font-medium">
+              {days} days{days !== wasDays && !backwards ? ` (was ${wasDays})` : ''}
+            </span>
+          </div>
+
+          {/* The two cases worth naming, because neither is visible in a pair
+              of dates on their own. */}
+          {!backwards && start > today && (
+            <p className="mt-2 text-xs text-ink-500">
+              Starts in the future, so the member is not admitted until {date(start)}.
+            </p>
+          )}
+
+          {!backwards && end < today && (
+            <p className="mt-2 text-xs text-amber-700">
+              This ends in the past. The membership will count as expired as soon as it is saved.
+            </p>
+          )}
+
+          {!backwards && days > wasDays && (
+            <p className="mt-2 text-xs text-amber-700">
+              {days - wasDays} more {days - wasDays === 1 ? 'day' : 'days'} than the member paid for. The price does not
+              change — use Discount if it should.
+            </p>
+          )}
+        </div>
+
+        <p className="text-xs text-ink-500">
+          The fingerprint readers are updated overnight. To let somebody in before then, open the door from the devices
+          screen.
+        </p>
+      </div>
+    </Modal>
+  )
+}
 function DiscountModal({
   membership,
   onClose,
@@ -1636,7 +1880,20 @@ function PaymentModal({
   onClose: () => void
   onDone: (message: string) => void
 }) {
-  const [amount, setAmount] = useState(String(membership.balance))
+  /*
+   * What is still owed on the package as a whole, when this term is half of
+   * one. The couple was quoted one price and pays it once; asking reception
+   * to take two payments of 10,000 for a 20,000 package is how one of them
+   * ends up unpaid and locked out at the door. The API carries whatever is
+   * over this member's own share onto their partner's term, so a single
+   * payment of the whole amount settles both halves.
+   */
+  const packageOwed = membership.package
+    ? Math.max(0, membership.package.total_amount - membership.package.total_paid)
+    : 0
+  const owed = packageOwed > 0 ? packageOwed : membership.balance
+
+  const [amount, setAmount] = useState(String(owed))
   const [method, setMethod] = useState('CASH')
   const [reference, setReference] = useState('')
   const [error, setError] = useState<string | null>(null)
@@ -1681,10 +1938,26 @@ function PaymentModal({
             <span>{membership.reference}</span>
           </div>
           <div className="mt-1 flex justify-between font-medium">
-            <span>Outstanding</span>
+            <span>Outstanding{membership.package ? ' on this half' : ''}</span>
             <span className="tabular">{money(membership.balance)}</span>
           </div>
+          {membership.package && packageOwed > 0 && (
+            <div className="mt-1 flex justify-between border-t border-ink-200 pt-2 font-semibold">
+              <span>Outstanding on the couple package</span>
+              <span className="tabular">{money(packageOwed)}</span>
+            </div>
+          )}
         </div>
+
+        {membership.package && packageOwed > membership.balance && (
+          <Alert tone="info">
+            This is one half of a package shared with{' '}
+            {membership.package.partner_name ?? 'their partner'}. Taking the full{' '}
+            {money(packageOwed)} here settles both halves — a second payment is not needed. Anything over{' '}
+            {money(membership.balance)} is receipted against{' '}
+            {membership.package.partner_name ?? 'the partner'} automatically.
+          </Alert>
+        )}
 
         <Field label="Amount received" required>
           <Input type="number" step="0.01" min="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} />

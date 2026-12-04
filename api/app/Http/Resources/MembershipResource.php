@@ -18,6 +18,8 @@ class MembershipResource extends JsonResource
             'membership_plan_id' => $this->membership_plan_id,
             'renewed_from_id' => $this->renewed_from_id,
             'upgraded_from_id' => $this->upgraded_from_id,
+            // Set when this term was half of a package sold to two people.
+            'partner_membership_id' => $this->partner_membership_id,
             'reference' => $this->reference,
             'plan_name' => $this->plan_name,
 
@@ -48,6 +50,42 @@ class MembershipResource extends JsonResource
             'cancelled_at' => $this->cancelled_at?->toIso8601String(),
             'cancellation_reason' => $this->cancellation_reason,
             'notes' => $this->notes,
+
+            /*
+             * The package this term is half of, seen whole.
+             *
+             * Each half carries its own share in `final_amount`, because that
+             * is what this member's invoice is for and what their payments
+             * have to settle. But the person at the counter is looking at a
+             * 20,000 package, and a screen that only ever says 10,000 invites
+             * them to collect it twice. So both numbers are published and the
+             * interface shows both: the package total, and this member's
+             * share of it.
+             */
+            'package' => $this->when(
+                $this->partner_membership_id !== null && $this->relationLoaded('partnerMembership'),
+                fn () => $this->partnerMembership === null ? null : [
+                    'membership_id' => $this->partnerMembership->id,
+                    'reference' => $this->partnerMembership->reference,
+                    'members_covered' => 2,
+                    // What the gym collects for the package, once, across both
+                    // halves - not what either member owes on their own.
+                    'total_amount' => round(
+                        (float) $this->final_amount + (float) $this->partnerMembership->final_amount,
+                        2,
+                    ),
+                    'total_paid' => round(
+                        (float) $this->paid_amount + (float) $this->partnerMembership->paid_amount,
+                        2,
+                    ),
+                    'partner_member_id' => $this->partnerMembership->member_id,
+                    'partner_name' => $this->partnerMembership->relationLoaded('member')
+                        ? $this->partnerMembership->member?->full_name
+                        : null,
+                    'partner_payment_status' => $this->partnerMembership->payment_status->value,
+                    'partner_status' => $this->partnerMembership->status->value,
+                ],
+            ),
 
             'member' => new MemberSummaryResource($this->whenLoaded('member')),
             'plan' => new MembershipPlanResource($this->whenLoaded('plan')),

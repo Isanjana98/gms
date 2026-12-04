@@ -177,6 +177,18 @@ export function PaymentsPage() {
                     </Td>
                     <Td>
                       <MemberCell member={payment.member} />
+                      {/* A couple package is one price paid once, but the
+                          ledger holds a row per member so each membership's
+                          paid amount is right and a refund knows whose money
+                          goes back. Left at that, this page would read as two
+                          people each paying their own half when one of them
+                          paid the lot. */}
+                      {payment.counter?.role === 'carried' && (
+                        <span className="block text-xs text-ink-500">
+                          paid by {payment.counter.paid_by_name ?? 'their partner'} on{' '}
+                          {payment.counter.origin_receipt}
+                        </span>
+                      )}
                     </Td>
                     <Td>{dateTime(payment.paid_at)}</Td>
                     <Td>{payment.payment_type_label}</Td>
@@ -188,6 +200,24 @@ export function PaymentsPage() {
                       <span className={payment.is_refund ? 'font-medium text-red-600' : 'font-medium'}>
                         {money(payment.amount)}
                       </span>
+                      {/* The amount column stays what each row settled, so it
+                          still adds up to what the gym actually took. The
+                          handover is said underneath rather than in place of
+                          it, or the two rows would sum to 30,000 for a 20,000
+                          package. */}
+                      {payment.counter?.role === 'origin' && (
+                        <span className="block text-xs text-ink-500">
+                          {money(payment.counter.total_taken)} taken ·{' '}
+                          {payment.counter.shares
+                            ?.map((s) => `${money(s.amount)} to ${s.member_name ?? 'partner'}`)
+                            .join(', ')}
+                        </span>
+                      )}
+                      {payment.counter?.role === 'carried' && (
+                        <span className="block text-xs text-ink-500">
+                          part of {money(payment.counter.total_taken)}
+                        </span>
+                      )}
                     </Td>
                     <Td align="right">
                       <div className="flex justify-end gap-1.5">

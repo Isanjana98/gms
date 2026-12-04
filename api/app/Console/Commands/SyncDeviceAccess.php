@@ -28,6 +28,15 @@ class SyncDeviceAccess extends Command
             $result['changed'],
         ));
 
+        if ($result['unreachable'] !== []) {
+            // Named, not counted. A number sends whoever reads the cron log
+            // to check every device; a name sends them to the one that is off.
+            $this->components->warn(sprintf(
+                'Gave up on %s after repeated failures. Retried tomorrow.',
+                implode(', ', $result['unreachable']),
+            ));
+        }
+
         if ($result['failed'] > 0) {
             // Not a failure of the command: the rest were synced and these are
             // retried tomorrow. Worth saying out loud all the same, because a

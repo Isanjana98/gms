@@ -32,6 +32,7 @@ class BiometricSyncService
     public function __construct(
         private readonly DeviceDriverFactory $drivers,
         private readonly AttendanceService $attendance,
+        private readonly AccessControlService $access,
     ) {}
 
     /** SRS 23 - Test connection, recording what the device reported. */
@@ -510,15 +511,37 @@ class BiometricSyncService
 
         foreach ($mappings as $mapping) {
             try {
-                $driver->upsertUser(new DeviceUser(
-                    biometricUserId: $mapping->biometric_user_id,
-                    name: $mapping->member?->full_name ?? $mapping->device_user_name,
-                ));
+                /*
+                 * Through the access service, not a bare DeviceUser.
+                 *
+                 * Constructed here by hand, the defaults are `enable: true`
+                 * and a ten-year validity window - so pressing "upload users"
+                 * re-admitted every lapsed member on the reader and wiped
+                 * their expiry dates off it, silently undoing the access
+                 * control. The two paths have to agree about what a member's
+                 * record should say, which means one of them deciding.
+                 */
+                $member = $mapping->member;
+
+                $state = $member === null
+                    ? new DeviceUser(
+                        biometricUserId: $mapping->biometric_user_id,
+                        name: $mapping->device_user_name,
+                    )
+                    : $this->access->desiredState($mapping, $member);
+
+                $driver->upsertUser($state);
 
                 $mapping->forceFill([
                     'sync_status' => 'SYNCED',
                     'sync_error' => null,
                     'last_synced_at' => now(),
+                    // Record what was written, so the nightly sweep does not
+                    // then send it all again.
+                    'access_enabled' => $state->enabled,
+                    'access_valid_until' => $state->validTo === null
+                        ? null
+                        : Carbon::parse($state->validTo)->toDateString(),
                 ])->save();
 
                 $sent++;

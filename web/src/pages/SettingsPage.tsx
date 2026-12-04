@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { BrandingManager } from '../components/BrandingManager'
 import { DataReset } from '../components/DataReset'
+import { SystemHealth } from '../components/SystemHealth'
 import { Alert, Button, Card, Field, FileButton, Input, LoadingBlock, PageHeader, Select } from '../components/ui'
 import { api, errorMessage } from '../lib/api'
 import { P, useAuth } from '../lib/auth'
@@ -172,6 +173,11 @@ export function SettingsPage() {
       )}
 
       <div className="space-y-6">
+        {/* First on the page, above the rules. A rule that is set correctly
+            does nothing at all if the scheduler that applies it is not
+            running, and that is not something anyone thinks to check. */}
+        <SystemHealth />
+
         {Object.entries(groups).map(([group, settings]) => (
           <Card key={group} title={group.charAt(0).toUpperCase() + group.slice(1)}>
             <div className="space-y-5">

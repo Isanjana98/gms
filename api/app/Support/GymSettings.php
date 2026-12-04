@@ -24,6 +24,7 @@ class GymSettings
         'membership.renew_from_expiry' => 'gms.membership.renew_from_expiry',
         'membership.renew_chain_grace_days' => 'gms.membership.renew_chain_grace_days',
         'membership.expiring_soon_days' => 'gms.membership.expiring_soon_days',
+        'biometric.push_validity_period' => 'gms.biometric.push_validity_period',
     ];
 
     public function get(string $key, ?int $branchId = null, mixed $default = null): mixed

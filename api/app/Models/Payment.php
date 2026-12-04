@@ -11,6 +11,7 @@ use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\SoftDeletes;
 
 /**
@@ -22,6 +23,7 @@ use Illuminate\Database\Eloquent\SoftDeletes;
  */
 #[Fillable([
     'branch_id', 'member_id', 'invoice_id', 'membership_id', 'refund_of_payment_id',
+    'settled_from_payment_id',
     'receipt_number', 'payment_type', 'amount', 'discount', 'method', 'reference',
     'paid_at', 'status', 'notes', 'received_by',
 ])]
@@ -63,6 +65,23 @@ class Payment extends Model
     public function receivedBy(): BelongsTo
     {
         return $this->belongsTo(User::class, 'received_by');
+    }
+
+    /**
+     * The receipt this one's money was actually taken on.
+     *
+     * Set only on the carried half of a package paid in a single handover.
+     * Null everywhere else, which means the member on the row paid it.
+     */
+    public function settledFrom(): BelongsTo
+    {
+        return $this->belongsTo(self::class, 'settled_from_payment_id');
+    }
+
+    /** The halves carried off this receipt onto other members' terms. */
+    public function settledPayments(): HasMany
+    {
+        return $this->hasMany(self::class, 'settled_from_payment_id');
     }
 
     /**

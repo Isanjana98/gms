@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\AttendanceSyncLog;
 use App\Models\BiometricDevice;
+use App\Services\Biometric\AccessControlService;
 use App\Services\Biometric\BiometricSyncService;
 use App\Support\Permissions;
 use Illuminate\Http\JsonResponse;
@@ -13,6 +14,16 @@ use Illuminate\Http\Request;
 /** SRS 13 / 24 / 29 - Synchronisation endpoints. */
 class BiometricSyncController extends Controller
 {
+    /**
+     * How long one push slice may take.
+     *
+     * Cloudflare sits in front of this installation and gives up at 100
+     * seconds with a 524 and no response body. Twenty leaves room for a slow
+     * reader at the end of a slice, and for the request itself, without ever
+     * coming near that.
+     */
+    private const SLICE_SECONDS = 20.0;
+
     public function __construct(private readonly BiometricSyncService $sync) {}
 
     /**
@@ -90,6 +101,111 @@ class BiometricSyncController extends Controller
             'unmatched' => $log->records_unmatched,
             'failed' => $log->records_failed,
         ], $log->status === 'FAILED' ? 422 : 200);
+    }
+
+    /**
+     * POST /api/biometric/access/push
+     *
+     * Write access decisions and expiry dates onto the readers now, rather
+     * than waiting for the nightly sweep at 00:30.
+     *
+     * The button exists because the sweep is quiet by design: it talks to a
+     * reader only when something changed, which is right every night of the
+     * year and wrong exactly twice - after a reader has been replaced or
+     * factory reset, and the first time expiry dates are turned on. Both
+     * leave the device holding something different from what this system
+     * believes it holds, and no ordinary sweep will ever correct it. `force`
+     * is what covers those.
+     *
+     * **Answers in slices, and says so.** Talking to a reader is a network
+     * round trip and an unplugged one takes the full HTTP timeout to admit
+     * it, so a few hundred members is minutes of work. The first version ran
+     * the lot inline and was cut off by Cloudflare at 100 seconds having done
+     * an unknown amount of it - the worst possible outcome, because nobody
+     * could tell what had landed. Each call now does what it can inside a
+     * fixed budget and hands back `cursor`; the caller comes straight back
+     * for the next slice until `done`.
+     *
+     * The budget is well inside the proxy limit rather than close to it. A
+     * single slow reader at the end of a slice must not be what pushes the
+     * response past it.
+     */
+    public function pushAccess(Request $request, AccessControlService $access): JsonResponse
+    {
+        abort_unless($request->user()->can(Permissions::DEVICES_SYNC), 403);
+
+        $data = $request->validate([
+            'device_id' => ['nullable', 'integer', 'exists:biometric_devices,id'],
+            'force' => ['nullable', 'boolean'],
+            'cursor' => ['nullable', 'integer', 'min:0'],
+        ]);
+
+        $device = isset($data['device_id'])
+            ? BiometricDevice::findOrFail($data['device_id'])
+            : null;
+
+        $result = $access->syncAll(
+            $device,
+            (bool) ($data['force'] ?? false),
+            isset($data['cursor']) ? (int) $data['cursor'] : null,
+            self::SLICE_SECONDS,
+        );
+
+        $firstSlice = ! isset($data['cursor']);
+
+        if ($firstSlice && $result['checked'] === 0 && $result['done']) {
+            return response()->json([
+                'message' => 'No enrolled members to push. Enrol a member on a reader first.',
+            ], 422);
+        }
+
+        return response()->json([
+            'message' => $this->pushMessage($result),
+            'checked' => $result['checked'],
+            'changed' => $result['changed'],
+            'failed' => $result['failed'],
+            'unreachable' => $result['unreachable'],
+            // Where to resume. Null with done=true means there is no more.
+            'cursor' => $result['last_id'],
+            'done' => $result['done'],
+        ], $result['done'] && $result['failed'] > 0 ? 207 : 200);
+    }
+
+    /** @param array{checked: int, changed: int, failed: int, done: bool, unreachable: list<string>} $result */
+    private function pushMessage(array $result): string
+    {
+        if (! $result['done']) {
+            // Mid-run. Said in the present tense because the caller is coming
+            // straight back and the number is not final.
+            return sprintf('%d member(s) pushed so far...', $result['checked']);
+        }
+
+        /*
+         * "Already up to date" is only true when nothing was updated AND
+         * nothing failed. Said after a reader refused every single record it
+         * reads as reassurance, which is the opposite of what happened.
+         */
+        $message = match (true) {
+            $result['changed'] > 0 => sprintf(
+                '%d member(s) checked, %d updated on a reader.',
+                $result['checked'],
+                $result['changed'],
+            ),
+            $result['failed'] > 0 => sprintf('%d member(s) checked, none updated.', $result['checked']),
+            default => sprintf('%d member(s) checked. Every reader was already up to date.', $result['checked']),
+        };
+
+        if ($result['unreachable'] !== []) {
+            // Named, because "3 failed" sends somebody to look at all of them.
+            $message .= sprintf(
+                ' Gave up on %s - check it is switched on and reachable.',
+                implode(', ', $result['unreachable']),
+            );
+        } elseif ($result['failed'] > 0) {
+            $message .= sprintf(' %d could not be reached.', $result['failed']);
+        }
+
+        return $message;
     }
 
     /** GET /api/biometric/sync-logs - SRS 13 synchronisation status and errors. */

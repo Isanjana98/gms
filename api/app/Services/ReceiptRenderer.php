@@ -26,7 +26,7 @@ class ReceiptRenderer
 
     public function render(Payment $payment): Response
     {
-        $payment->load(['member', 'branch', 'membership', 'receivedBy', 'invoice']);
+        $payment->load(['member', 'branch', 'membership', 'receivedBy', 'invoice', 'settledFrom.member']);
 
         $pdf = Pdf::loadView('pdf.receipt', [
             'payment' => $payment,

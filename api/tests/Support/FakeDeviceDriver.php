@@ -36,6 +36,17 @@ class FakeDeviceDriver implements DeviceDriver
     /** @var array<int, array{id: string, enabled: bool}> */
     public static array $upsertedWith = [];
 
+    /**
+     * The validity window written with each upsert.
+     *
+     * Kept apart from $upsertedWith so the many tests asserting on that
+     * array's exact shape keep working - and because what a test cares
+     * about here is usually one or the other, not both.
+     *
+     * @var array<int, array{id: string, valid_to: ?string}>
+     */
+    public static array $validityPushed = [];
+
     /** @var array<int, int> */
     public static array $doorsOpened = [];
 
@@ -43,6 +54,18 @@ class FakeDeviceDriver implements DeviceDriver
 
     /** Biometric user id whose upsert should fail, as an offline reader would. */
     public static ?string $throwOnUpsertFor = null;
+
+    /** When true every upsert fails, as an unplugged reader would. */
+    public static bool $upsertAlwaysFails = false;
+
+    /**
+     * Seconds each upsert takes, to stand in for a slow reader.
+     *
+     * A real terminal is a network round trip and an unplugged one costs the
+     * full HTTP timeout to say so. Tests that are about *time* need
+     * something to spend.
+     */
+    public static float $upsertDelay = 0.0;
 
     public function __construct(private readonly BiometricDevice $device) {}
 
@@ -52,12 +75,15 @@ class FakeDeviceDriver implements DeviceDriver
         self::$users = [];
         self::$uploaded = [];
         self::$upsertedWith = [];
+        self::$validityPushed = [];
         self::$deleted = [];
         self::$windows = [];
         self::$doorsOpened = [];
         self::$throwOnFetch = null;
         self::$throwOnOpenDoor = null;
         self::$throwOnUpsertFor = null;
+        self::$upsertAlwaysFails = false;
+        self::$upsertDelay = 0.0;
     }
 
     public function testConnection(): DeviceInfo
@@ -88,12 +114,17 @@ class FakeDeviceDriver implements DeviceDriver
 
     public function upsertUser(DeviceUser $user): bool
     {
-        if (self::$throwOnUpsertFor === $user->biometricUserId) {
+        if (self::$upsertDelay > 0) {
+            usleep((int) (self::$upsertDelay * 1_000_000));
+        }
+
+        if (self::$upsertAlwaysFails || self::$throwOnUpsertFor === $user->biometricUserId) {
             throw new \RuntimeException('Device unreachable.');
         }
 
         self::$uploaded[] = $user->biometricUserId;
         self::$upsertedWith[] = ['id' => $user->biometricUserId, 'enabled' => $user->enabled];
+        self::$validityPushed[] = ['id' => $user->biometricUserId, 'valid_to' => $user->validTo];
 
         // Behave like a device: the user is there afterwards, so a findUser()
         // that follows an upsert tells the truth.

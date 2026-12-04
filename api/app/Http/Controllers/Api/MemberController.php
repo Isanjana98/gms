@@ -107,6 +107,9 @@ class MemberController extends Controller
             'trainer:id,full_name,specialization',
             'currentMembership.plan:id,name,code',
             'memberships.plan:id,name,code',
+            // The other half of any couple package, so each member's card can
+            // show the price of the package and not only their share of it.
+            'memberships.partnerMembership.member:id,full_name,membership_number',
             'biometricUsers.device:id,name,code',
             'partner:id,full_name,membership_number',
         ]);

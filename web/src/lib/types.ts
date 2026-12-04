@@ -40,6 +40,8 @@ export interface MembershipPlan {
   duration_unit: 'DAY' | 'WEEK' | 'MONTH' | 'YEAR'
   duration_label: string
   price: number
+  /** 1 for an ordinary plan. 2 means `price` is a couple package's total. */
+  members_covered: number
   default_discount: number
   registration_fee: number
   grace_days: number
@@ -80,6 +82,33 @@ export interface Membership {
   cancellation_reason?: string | null
   notes?: string | null
   member?: MemberSummary
+  /** The other half of a package sold to two people, when there is one. */
+  partner_membership_id?: number | null
+  /**
+   * The package seen whole, present only on a term that is half of one.
+   *
+   * `final_amount` above is this member's share, because that is what their
+   * own invoice is for. `package.total_amount` is what the gym collects for
+   * the package once, across both halves — the number the couple was quoted
+   * and the number reception has to recognise when they pay it in one go.
+   */
+  package?: CouplePackage | null
+}
+
+/** A package covering two members, as it looks from either half of it. */
+export interface CouplePackage {
+  /** The partner's membership — their term, not this one. */
+  membership_id: number
+  reference: string
+  members_covered: number
+  /** Both shares added back together: the price of the package. */
+  total_amount: number
+  /** Taken so far across both halves. */
+  total_paid: number
+  partner_member_id: number
+  partner_name: string | null
+  partner_payment_status: SettlementStatus
+  partner_status: MembershipStatus
 }
 
 /** What an upgrade would cost, quoted before anything is committed. */
@@ -163,6 +192,35 @@ export interface Payment {
   notes?: string | null
   member?: MemberSummary
   received_by?: { id: number; name: string } | null
+  /** Set when this receipt's money was taken on another one. */
+  settled_from_payment_id?: number | null
+  /**
+   * The handover at the counter, when one payment covered more than one
+   * member. Null on an ordinary receipt, which is nearly all of them.
+   */
+  counter?: CounterHandover | null
+}
+
+/**
+ * One amount handed over at the counter, split across the receipts it
+ * settled.
+ *
+ * Each payment row's own `amount` is what it settled — that is what the
+ * membership was paid and what a refund would return, so it has to stay
+ * truthful per row. This describes the thing a person watched happen: who
+ * put the money down, and how much of it.
+ */
+export interface CounterHandover {
+  /** `origin` is the row the money was taken on; `carried` was settled from it. */
+  role: 'origin' | 'carried'
+  origin_payment_id: number
+  origin_receipt: string
+  paid_by_member_id: number
+  paid_by_name: string | null
+  /** The whole amount that changed hands, across every receipt it settled. */
+  total_taken: number
+  /** On an `origin` row: what went onto other members. Null on a carried one. */
+  shares: { payment_id: number; receipt_number: string; member_id: number; member_name: string | null; amount: number }[] | null
 }
 
 export interface ExpenseCategory {

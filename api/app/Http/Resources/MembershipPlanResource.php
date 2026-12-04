@@ -21,6 +21,9 @@ class MembershipPlanResource extends JsonResource
             'duration_unit' => $this->duration_unit,
             'duration_label' => $this->duration_label,
             'price' => (float) $this->price,
+            // 1 for an ordinary plan. 2 means `price` is the price of a
+            // couple package, divided between the two members when it sells.
+            'members_covered' => (int) ($this->members_covered ?? 1),
             'default_discount' => (float) $this->default_discount,
             'registration_fee' => (float) $this->registration_fee,
             'grace_days' => $this->grace_days,

@@ -29,6 +29,7 @@ use App\Http\Controllers\Api\PaymentController;
 use App\Http\Controllers\Api\RegistrationQuestionController;
 use App\Http\Controllers\Api\ReportController;
 use App\Http\Controllers\Api\SettingController;
+use App\Http\Controllers\Api\SystemHealthController;
 use App\Http\Controllers\Api\TrainerController;
 use App\Http\Controllers\Api\UserController;
 use App\Http\Controllers\Api\WebsiteController;
@@ -268,6 +269,11 @@ Route::middleware(['auth:sanctum', 'staff.only', 'active.user'])->group(function
     // the refund permission rather than the membership ones.
     Route::post('memberships/{membership}/discount', [MembershipController::class, 'discount'])
         ->middleware('permission:'.Permissions::PAYMENTS_REFUND)->name('memberships.discount');
+    // Moves a term's dates. Needs RENEW *and* REFUND together: extending a
+    // membership hands out access nobody paid for, which is reception's
+    // temptation, not reception's decision.
+    Route::post('memberships/{membership}/period', [MembershipController::class, 'changePeriod'])
+        ->middleware('permission:'.Permissions::MEMBERSHIPS_RENEW)->name('memberships.period');
     Route::post('memberships/{membership}/activate', [MembershipController::class, 'activate'])
         ->middleware('permission:'.Permissions::MEMBERSHIPS_CREATE)->name('memberships.activate');
     Route::post('memberships/{membership}/suspend', [MembershipController::class, 'suspend'])
@@ -357,6 +363,13 @@ Route::middleware(['auth:sanctum', 'staff.only', 'active.user'])->group(function
         Route::middleware('permission:'.Permissions::DEVICES_SYNC)->group(function () {
             Route::post('sync', [BiometricSyncController::class, 'attendance'])->name('sync');
             Route::post('users/sync', [BiometricSyncController::class, 'users'])->name('users.sync');
+
+            // Write access decisions and expiry dates onto the readers now,
+            // instead of waiting for the 00:30 sweep. Throttled: it walks
+            // every enrolled member on every device, and holding a small
+            // terminal busy is not something to allow on a key repeat.
+            Route::post('access/push', [BiometricSyncController::class, 'pushAccess'])
+                ->middleware('throttle:6,1')->name('access.push');
         });
 
         Route::middleware('permission:'.Permissions::ENROLLMENT_MANAGE)->group(function () {
@@ -473,6 +486,12 @@ Route::middleware(['auth:sanctum', 'staff.only', 'active.user'])->group(function
     Route::middleware('permission:'.Permissions::SETTINGS_MANAGE)->group(function () {
         Route::get('settings', [SettingController::class, 'index'])->name('settings.index');
         Route::match(['put', 'patch'], 'settings', [SettingController::class, 'update'])->name('settings.update');
+
+        // Is the scheduler running? Everything automatic depends on one cron
+        // entry, and when it is missing nothing fails - things simply stop
+        // happening. Behind the settings permission because the answer
+        // includes this installation's own filesystem path.
+        Route::get('system/health', [SystemHealthController::class, 'index'])->name('system.health');
     });
 
     // --- Branding: gym name, logo, sign-in imagery -------------------

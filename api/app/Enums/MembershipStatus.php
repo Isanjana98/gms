@@ -17,6 +17,24 @@ enum MembershipStatus: string
         return $this === self::ACTIVE;
     }
 
+    /**
+     * The statuses that let a member through the door, as a list for a query.
+     *
+     * Derived from allowsEntry() rather than written out again, so the two
+     * can never disagree - a second hand-maintained list is how a status
+     * added later ends up admitting people at the turnstile but not on the
+     * readers, or the other way round.
+     *
+     * @return list<string>
+     */
+    public static function admitting(): array
+    {
+        return array_values(array_map(
+            fn (self $case) => $case->value,
+            array_filter(self::cases(), fn (self $case) => $case->allowsEntry()),
+        ));
+    }
+
     /** Terminal states never transition again, so jobs can skip them. */
     public function isTerminal(): bool
     {

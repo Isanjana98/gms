@@ -12,6 +12,7 @@ use App\Http\Middleware\EnsureTokenBelongsToMember;
 use App\Http\Middleware\EnsureTokenBelongsToStaff;
 use App\Http\Middleware\EnsureUserIsActive;
 use App\Http\Middleware\SecurityHeaders;
+use App\Models\ScheduledTaskRun;
 use App\Http\Middleware\ThrottleInstall;
 use Illuminate\Auth\AuthenticationException;
 use Illuminate\Console\Scheduling\Schedule;
@@ -202,4 +203,53 @@ return Application::configure(basePath: dirname(__DIR__))
         // SRS 30 - Daily backup, with a full weekly copy retained longer.
         $schedule->command(BackupDatabase::class, ['--type=DAILY'])->dailyAt('02:00');
         $schedule->command(BackupDatabase::class, ['--type=WEEKLY'])->weeklyOn(0, '03:00');
+
+        /*
+         * A task that does nothing, every minute.
+         *
+         * Everything above runs only because one cron entry calls
+         * `schedule:run`. When that entry is missing, names the wrong PHP
+         * binary or points at the wrong directory, nothing fails loudly -
+         * memberships just stop expiring, and the first anyone knows is a
+         * member walking in on a term that ran out weeks ago.
+         *
+         * This is what lets the system say "the scheduler has not run since
+         * Tuesday" instead of leaving somebody to infer it from the absence
+         * of backups. Without it, a quiet morning and a dead cron look
+         * exactly alike: no task was due, so no task recorded a run.
+         */
+        $schedule->call(fn () => null)
+            ->everyMinute()
+            ->name(ScheduledTaskRun::HEARTBEAT)
+            ->withoutOverlapping();
+
+        /*
+         * Attach the status hooks to every task at once, including the
+         * heartbeat, rather than repeating two lines per task above.
+         *
+         * Registered here, after the definitions, because `events()` has to
+         * be read once they all exist. A task added later is picked up
+         * automatically - which is the point: the one that gets forgotten is
+         * the one nobody thought to instrument.
+         */
+        foreach ($schedule->events() as $event) {
+            $task = ScheduledTaskRun::taskKey((string) $event->command, $event->description);
+
+            // Hooks must never throw. By the time they run the task has
+            // already done its work, and failing to write a status row is
+            // not a reason to report the task as failed.
+            $event->onSuccess(function () use ($task) {
+                try {
+                    ScheduledTaskRun::record($task, true);
+                } catch (\Throwable) {
+                }
+            });
+
+            $event->onFailure(function () use ($task) {
+                try {
+                    ScheduledTaskRun::record($task, false, 'The task reported a failure. See the log.');
+                } catch (\Throwable) {
+                }
+            });
+        }
     })->create();

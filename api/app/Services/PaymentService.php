@@ -71,8 +71,95 @@ class PaymentService
 
             $this->settle($payment);
 
+            $this->spillOntoPartner($payment, $membership, $data);
+
             return $payment->refresh();
         }));
+    }
+
+    /**
+     * Carry what one half of a shared package was overpaid onto the other.
+     *
+     * A couple pays once. They hand over 20,000 at the counter for a package
+     * that is two terms of 10,000, and reception takes it against whichever
+     * of them is on the screen. Without this the whole 20,000 lands on that
+     * member - who then reads as overpaid by 10,000 - while their partner
+     * stays UNPAID and PENDING, which means refused at the door by a system
+     * that has already been paid in full for them.
+     *
+     * Written as a second payment row rather than by moving the first,
+     * because the two terms are separately invoiced and separately
+     * refundable: one receipt that silently settles somebody else's invoice
+     * is a receipt that cannot be unwound later. Each member ends up with
+     * their own record of their own half, which is what the books need, while
+     * the desk still takes one payment.
+     *
+     * Only the overflow moves, and only as far as the partner's balance: a
+     * genuine overpayment on a couple term stays an overpayment rather than
+     * being pushed onto somebody who does not owe it.
+     */
+    private function spillOntoPartner(Payment $payment, ?Membership $membership, array $data): void
+    {
+        if ($membership === null || $membership->partner_membership_id === null) {
+            return;
+        }
+
+        // Refreshed because settle() has just rewritten paid_amount on it.
+        $overflow = round(-1 * (float) $membership->refresh()->balance, 2);
+
+        if ($overflow <= 0) {
+            return;
+        }
+
+        $partner = Membership::with('member')->find($membership->partner_membership_id);
+
+        if ($partner === null || $partner->status === MembershipStatus::CANCELLED) {
+            return;
+        }
+
+        $owed = round((float) $partner->balance, 2);
+
+        if ($owed <= 0) {
+            return;
+        }
+
+        $share = min($overflow, $owed);
+
+        $theirs = Payment::create([
+            'branch_id' => $partner->branch_id,
+            'member_id' => $partner->member_id,
+            'invoice_id' => $partner->invoices()->value('id'),
+            'membership_id' => $partner->getKey(),
+            // The receipt the money was actually handed over on. Without this
+            // the payments report reads as two people having each paid their
+            // own half, when one of them paid the lot.
+            'settled_from_payment_id' => $payment->getKey(),
+            'receipt_number' => $this->numbers->receiptNumber(),
+            'payment_type' => $payment->payment_type,
+            'amount' => $share,
+            'discount' => 0,
+            'method' => $payment->method,
+            'reference' => $payment->reference,
+            'paid_at' => $payment->paid_at,
+            'status' => 'COMPLETED',
+            'notes' => trim(sprintf(
+                "%s\n%s",
+                (string) ($data['notes'] ?? ''),
+                sprintf(
+                    'Share of the %s package paid on receipt %s.',
+                    $partner->plan_name,
+                    $payment->receipt_number,
+                ),
+            )),
+            'received_by' => Auth::id(),
+        ]);
+
+        // And take it back off the receipt that was holding it, so the two
+        // rows add up to the one amount that crossed the counter.
+        $payment->forceFill(['amount' => round((float) $payment->amount - $share, 2)])->save();
+
+        $this->recompute($payment->invoice, $membership);
+        $this->recompute($theirs->invoice, $partner);
     }
 
     /**
@@ -84,6 +171,28 @@ class PaymentService
      */
     public function refund(Payment $payment, ?float $amount = null, ?string $reason = null): Payment
     {
+        /*
+         * A credit transfer is not money the gym holds.
+         *
+         * The incoming half of an upgrade's pair is the member's own earlier
+         * payment arriving on a new term - and that earlier payment is still
+         * in the ledger, still refundable, still showing a Refund button of
+         * its own. Allowing both would pay the same five thousand back twice
+         * and leave the books balanced, because the pair nets to nothing and
+         * the two refunds are each individually defensible.
+         *
+         * To give an upgraded member their money back, refund the original
+         * receipt they were handed. That is the one that records cash
+         * actually crossing the counter.
+         */
+        if ($payment->payment_type === PaymentType::CREDIT_TRANSFER) {
+            throw new \InvalidArgumentException(sprintf(
+                'Receipt %s is a credit transfer, not money taken at the counter. '
+                .'Refund the original payment it was carried over from.',
+                $payment->receipt_number,
+            ));
+        }
+
         if ($payment->is_refund) {
             throw new \InvalidArgumentException('A refund cannot itself be refunded.');
         }

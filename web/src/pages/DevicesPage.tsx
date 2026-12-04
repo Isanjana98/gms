@@ -24,6 +24,19 @@ import { P, useAuth } from '../lib/auth'
 import { dateTime, relative } from '../lib/format'
 import type { BiometricDevice, BiometricUser, MemberSummary, Paginated, SyncStatus } from '../lib/types'
 
+/** One slice of a push to the readers. */
+interface PushResult {
+  message: string
+  checked: number
+  changed: number
+  failed: number
+  /** Readers that stopped answering, named so nobody has to check them all. */
+  unreachable: string[]
+  /** Where to resume. */
+  cursor: number | null
+  done: boolean
+}
+
 interface SyncLog {
   id: number
   device: string | null
@@ -112,6 +125,75 @@ export function DevicesPage() {
     onError: (error) => toast.error(errorMessage(error)),
   })
 
+  /**
+   * Write everybody's access decision and expiry date onto the readers now.
+   *
+   * The nightly sweep is quiet by design — it talks to a reader only when
+   * something changed, which is right every night of the year and wrong
+   * exactly twice: after a reader is replaced or factory reset, and the first
+   * time expiry dates are switched on. Both leave the device holding
+   * something different from what this system believes it holds, and nothing
+   * in the normal flow will ever correct it.
+   *
+   * Driven in slices. Talking to a reader is a network round trip and an
+   * unplugged one takes the full timeout to admit it, so a few hundred
+   * members is minutes of work — far past the 100 seconds Cloudflare allows a
+   * single request. The server does what it can, hands back a cursor, and
+   * this calls straight back until it says done.
+   */
+  const [pushing, setPushing] = useState<string | null>(null)
+
+  const pushAccess = async ({ deviceId, force }: { deviceId?: number; force?: boolean }) => {
+    let cursor: number | null = null
+    let checked = 0
+    let changed = 0
+
+    setPushing('Pushing to the readers...')
+
+    try {
+      // Bounded rather than `while (true)`. A server that somehow never
+      // reported done would otherwise spin here for as long as the page is
+      // open; 200 slices is far more work than any gym has.
+      for (let slice = 0; slice < 200; slice++) {
+        // The body is built first and the result annotated, because the two
+        // refer to each other through `cursor` — it goes out in the request
+        // and comes back in the response — and TypeScript will not infer its
+        // way round that circle.
+        const body: Record<string, number | boolean> = {
+          ...(deviceId ? { device_id: deviceId } : {}),
+          ...(force ? { force: true } : {}),
+          ...(cursor === null ? {} : { cursor }),
+        }
+
+        const data: PushResult = (await api.post<PushResult>('/biometric/access/push', body)).data
+
+        checked += data.checked
+        changed += data.changed
+
+        if (data.done) {
+          // A partial result is not a success. Some readers took it and some
+          // did not, and a green toast would have somebody walk away from
+          // that.
+          if (data.failed > 0 || data.unreachable.length > 0) toast.error(data.message)
+          else toast.success(data.message)
+          refresh()
+          return
+        }
+
+        cursor = data.cursor
+        setPushing(`Pushed ${checked} member${checked === 1 ? '' : 's'}, ${changed} updated...`)
+      }
+
+      toast.error(`Stopped after ${checked} members — the readers are not keeping up. Try one device at a time.`)
+      refresh()
+    } catch (error) {
+      toast.error(errorMessage(error))
+      refresh()
+    } finally {
+      setPushing(null)
+    }
+  }
+
   const openDoor = useMutation({
     mutationFn: async ({ deviceId, reason }: { deviceId: number; reason: string }) =>
       (await api.post(`/biometric/devices/${deviceId}/open-door`, { reason })).data,
@@ -134,6 +216,11 @@ export function DevicesPage() {
             {canSync && (
               <Button variant="secondary" loading={sync.isPending} onClick={() => sync.mutate(undefined)}>
                 Sync attendance now
+              </Button>
+            )}
+            {canSync && (
+              <Button variant="secondary" loading={pushing !== null} onClick={() => void pushAccess({})}>
+                {pushing ?? 'Push access to readers'}
               </Button>
             )}
             {canManage && <Button onClick={() => setCreating(true)}>Add device</Button>}
@@ -257,6 +344,20 @@ export function DevicesPage() {
                               onClick={() => syncUsers.mutate({ deviceId: device.id, direction: 'down' })}
                             >
                               Read users
+                            </Button>
+                            {/* Rewrites every record on this one reader,
+                                whether or not we believe it already has it.
+                                For a device that has been replaced or factory
+                                reset, where what it holds and what we think it
+                                holds have come apart and no ordinary sweep
+                                will notice. */}
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              loading={pushing !== null}
+                              onClick={() => void pushAccess({ deviceId: device.id, force: true })}
+                            >
+                              Rewrite access
                             </Button>
                           </>
                         )}

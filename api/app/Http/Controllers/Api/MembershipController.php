@@ -47,6 +47,7 @@ class MembershipController extends Controller
                 // has nothing to match on and every partner comes back null.
                 'member:id,full_name,membership_number,telephone,status,photo_path,membership_expires_on,partner_member_id',
                 'member.partner:id,full_name,membership_number',
+                'partnerMembership.member:id,full_name,membership_number',
                 'plan:id,name,code',
             ])
             ->orderByDesc('created_at')
@@ -73,12 +74,35 @@ class MembershipController extends Controller
         $member = Member::findOrFail($data['member_id']);
         $plan = MembershipPlan::findOrFail($data['membership_plan_id']);
 
-        $membership = $this->memberships->create($member, $plan, $data);
+        try {
+            $membership = $this->memberships->create($member, $plan, $data);
+        } catch (\InvalidArgumentException|\RuntimeException $e) {
+            // Chiefly a shared package sold to somebody with no partner
+            // linked. The message names what to do about it, so it has to
+            // reach the desk rather than becoming a 500.
+            return response()->json(['message' => $e->getMessage()], 422);
+        }
 
-        $membership->load(['member:id,full_name,membership_number', 'plan:id,name,code', 'invoices']);
+        $membership->load([
+            'member:id,full_name,membership_number',
+            'plan:id,name,code',
+            'invoices',
+            'partnerMembership.member:id,full_name,membership_number',
+        ]);
+
+        $partner = $membership->partnerMembership;
 
         return (new MembershipResource($membership))
-            ->additional(['message' => "Membership {$membership->reference} created."])
+            ->additional(['message' => $partner === null
+                ? "Membership {$membership->reference} created."
+                : sprintf(
+                    'Membership %s created, and %s for %s. %s each.',
+                    $membership->reference,
+                    $partner->reference,
+                    $partner->member?->full_name ?? 'their partner',
+                    number_format((float) $membership->final_amount, 2),
+                ),
+            ])
             ->response()
             ->setStatusCode(201);
     }
@@ -90,8 +114,13 @@ class MembershipController extends Controller
             'member:id,full_name,membership_number,telephone,email,status,photo_path',
             'plan:id,name,code',
             'payments.receivedBy:id,name',
+            'payments.settledFrom:id,receipt_number,member_id,amount',
+            'payments.settledFrom.member:id,full_name,membership_number',
+            'payments.settledPayments:id,settled_from_payment_id,receipt_number,member_id,amount',
+            'payments.settledPayments.member:id,full_name,membership_number',
             'invoices.items',
             'renewedFrom:id,reference,start_date,end_date',
+            'partnerMembership.member:id,full_name,membership_number',
         ]);
 
         return new MembershipResource($membership);
@@ -303,6 +332,59 @@ class MembershipController extends Controller
                     $membership->reference,
                     number_format((float) $membership->final_amount, 2),
                 ),
+            ['data' => new MembershipResource($membership)],
+        );
+    }
+
+    /**
+     * POST /api/memberships/{membership}/period
+     *
+     * Move a term's start and end dates.
+     *
+     * Behind both MEMBERSHIPS_RENEW and PAYMENTS_REFUND, which together mean
+     * gym administrators and above. Either one alone is too broad: extending
+     * a term is giving away access that was never paid for, so reception -
+     * who hold RENEW - should not be able to do it unsupervised, and an
+     * accountant, who holds REFUND, has no business moving the dates on
+     * somebody's gym membership at all.
+     */
+    public function changePeriod(Request $request, Membership $membership): JsonResponse
+    {
+        abort_unless(
+            $request->user()->can(Permissions::MEMBERSHIPS_RENEW)
+                && $request->user()->can(Permissions::PAYMENTS_REFUND),
+            403,
+        );
+
+        $data = $request->validate([
+            'start_date' => ['required', 'date'],
+            // Deliberately not `after_or_equal:start_date` - the service
+            // raises that, and in its own words, so the API and a direct
+            // call to the service cannot disagree about what is allowed.
+            'end_date' => ['required', 'date'],
+            'reason' => ['nullable', 'string', 'max:255'],
+        ]);
+
+        try {
+            $membership = $this->memberships->changePeriod(
+                $membership,
+                $data['start_date'],
+                $data['end_date'],
+                $data['reason'] ?? null,
+            );
+        } catch (\InvalidArgumentException|\RuntimeException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        }
+
+        $membership->load(['member:id,full_name,membership_number', 'plan:id,name,code']);
+
+        return $this->ok(
+            sprintf(
+                '%s now runs %s to %s.',
+                $membership->reference,
+                $membership->start_date->format('d M Y'),
+                $membership->end_date->format('d M Y'),
+            ),
             ['data' => new MembershipResource($membership)],
         );
     }
